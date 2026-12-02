@@ -34,6 +34,17 @@
   }
   const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
   const PROSE_LIMIT = 4000;
+  function wordPart(text, limit, wordLimit = Infinity) {
+    let cut = 0, count = 0;
+    for (const word of text.slice(0, limit + 1).matchAll(/\S+/gu)) {
+      const end = word.index + word[0].length;
+      if (end > limit) break;
+      cut = end;
+      if (++count === wordLimit) break;
+    }
+    if (!cut) cut = limit - Number(/[\ud800-\udbff]/u.test(text[limit - 1]));
+    return text.slice(0, cut);
+  }
   function prosePart(text, opening = false, limit = PROSE_LIMIT) {
     const head = text.slice(0, limit + 1);
     const target = Math.min(600, limit);
@@ -41,6 +52,7 @@
     for (const { segment, index } of sentences.segment(head)) {
       const end = index + segment.trimEnd().length;
       if (end > limit || end === head.length && head.length < text.length) break;
+      if (index + segment.length === head.length && !/[.!?…]["'”’)\]]*$/u.test(segment.trimEnd())) break;
       if (sentence && end > target) return head.slice(0, sentence);
       if (opening || end >= target) {
         if (end <= 1000) return head.slice(0, end);
@@ -62,13 +74,9 @@
     }
     if (clause) return head.slice(0, clause);
     if (sentence) return head.slice(0, sentence);
-    if (text.length <= limit) return text;
-    let cut = 0;
-    for (const match of head.matchAll(/\s+/gu)) {
-      if (match.index > 0) cut = match.index;
-    }
-    if (!cut) cut = limit - Number(/[\ud800-\udbff]/u.test(head[limit - 1]));
-    return head.slice(0, cut);
+    if (opening) return wordPart(text, Math.min(240, limit), 25);
+    if (text.length <= target) return text;
+    return wordPart(text, target);
   }
   function openingChunksFor(text, limit = 1200) {
     if (!Number.isInteger(limit) || limit < 32) throw new Error('Invalid passage limit.');

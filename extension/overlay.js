@@ -608,17 +608,18 @@
     if (panelDirty) schedulePanelWrite();
   }
   function startWordFrames() {
-    stopWordFrames();
-    if (codeScrolling) return;
+    if (wordFrame !== null || state.closed || codeScrolling || !state.playing) return;
     if (panelWriteFrame !== null) cancelAnimationFrame(panelWriteFrame);
     panelWriteFrame = null;
     const tick = () => {
-      wordFrame = null;
-      if (state.closed) return;
-      flushPanelWrites();
-      if (!state.playing) return;
-      paintCurrentWord();
-      wordFrame = requestAnimationFrame(tick);
+      const frame = wordFrame;
+      if (state.playing && !state.closed && !codeScrolling) {
+        flushPanelWrites();
+        paintCurrentWord();
+      }
+      if (wordFrame !== frame) return;
+      if (state.playing && !state.closed && !codeScrolling) wordFrame = requestAnimationFrame(tick);
+      else stopWordFrames();
     };
     wordFrame = requestAnimationFrame(tick);
   }
@@ -758,11 +759,19 @@
         const sampleRate = buffer.sampleRate;
         const { start, end } = window.SonoraTempo.speechRange(buffer.getChannelData(0), sampleRate);
         const first = Math.max(0, start - Math.ceil(sampleRate * 0.006));
-        const last = Math.min(buffer.length, end + Math.ceil(sampleRate * (endsPassage ? 0.14 : 0.009)));
-        const channels = Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel).subarray(first, last));
+        const last = end + Math.ceil(sampleRate * 0.14);
+        const channels = Array.from({ length: buffer.numberOfChannels }, (_, channel) => {
+          const samples = buffer.getChannelData(channel).subarray(first, last);
+          if (rate === 1 || last <= buffer.length) return samples;
+          const padded = new Float32Array(last - first);
+          padded.set(samples);
+          return padded;
+        });
         const stretched = window.SonoraTempo.stretch(channels, sampleRate, rate);
-        const playable = context.createBuffer(stretched.length, stretched[0].length, sampleRate);
-        stretched.forEach((channel, index) => playable.copyToChannel(channel, index));
+        const outputEnd = endsPassage ? stretched[0].length : Math.min(stretched[0].length,
+          window.SonoraTempo.speechRange(stretched[0], sampleRate).end + Math.ceil(sampleRate * 0.009));
+        const playable = context.createBuffer(stretched.length, outputEnd, sampleRate);
+        stretched.forEach((channel, index) => playable.copyToChannel(channel.subarray(0, outputEnd), index));
         return { buffer, playable, leading: first / sampleRate, rate };
       });
     }
@@ -1195,7 +1204,7 @@
     if (activeHighlightEntry !== entry || entry?.kind === 'code') markCurrentBlock(item.blockIndex, item.blockKey);
     revealPassage(entry, item);
     savePosition();
-    if (wordFrame === null) startWordFrames();
+    startWordFrames();
     setStatus(`Playing passage ${passageLabel()}`, 'ready');
     updateTransport();
   }
@@ -1289,10 +1298,10 @@
         setStatus(data.message || 'Start the Sonora supervisor.', 'error');
         state.voiceTimer = setTimeout(() => { state.voiceTimer = null; checkVoice(); }, 5000);
       }
-    } catch {
+    } catch (error) {
       if (state.closed) return;
       state.ready = false;
-      setStatus('Sonora is offline — start the Sonora supervisor.', 'error');
+      setStatus(error.status ? error.message : 'Sonora is offline — start the Sonora supervisor.', 'error');
       state.voiceTimer = setTimeout(() => { state.voiceTimer = null; checkVoice(); }, 3000);
     }
   }

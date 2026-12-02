@@ -5,14 +5,16 @@ const {spawn} = require('child_process');
 const readline = require('readline');
 const config = require('./config');
 const audioCache = require('./cache');
+const { build, fingerprintAssets, modelFiles } = require('./identity');
 
 function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
-  let worker = null, state = 'not-installed', serial = 0, startupTimer, activeJob = null;
+  let worker = null, state = 'not-installed', serial = 0, startupTimer, activeJob = null, identity;
   const pending = new Map(), inflight = new Map(), readyWaiters = new Set();
-  const installed = () => fs.existsSync(config.python) && ['config.json','kokoro-v1_0.pth','voices/af_heart.pt','voices/af_bella.pt'].every(f=>fs.existsSync(path.join(config.modelDir,f)));
+  const installed = () => fs.existsSync(config.python) && modelFiles.every(f=>fs.existsSync(path.join(config.modelDir,f)));
   function start() {
     if (worker || !installed()) return;
     state = 'loading';
+    identity = { instance: crypto.randomUUID(), assets: fingerprintAssets().catch(() => null) };
     worker = spawn(config.python, ['-u',path.join(__dirname,'worker.py')], {env:{...process.env,NARRATION_HOME:config.home,NARRATION_DEVICE:config.device},stdio:['pipe','pipe','pipe']});
     const thisWorker = worker;
     startupTimer = setTimeout(()=>{if(state === 'loading') thisWorker.kill();},120000);
@@ -77,9 +79,13 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
   }
   function pump() {
     if(activeJob || !worker || state !== 'ready') return;
-    let job;
+    let job, priority = Infinity;
     for (const waiting of pending.values()) {
-      if (!job || waiting.priority < job.priority) job = waiting;
+      for (const consumer of waiting.consumers) {
+        if (consumer.priority >= priority) continue;
+        job = waiting;
+        priority = consumer.priority;
+      }
     }
     if(!job) return;
     activeJob=job;job.sent=true;
@@ -115,24 +121,24 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
     let job=inflight.get(key);
     if(!job) {
       if(pending.size >= 6) throw Object.assign(new Error('The local voice queue is full. Please wait for the current passage.'),{status:429});
-      job={id:++serial,text,voice,priority,consumers:0,sent:false,timer:null};
+      job={id:++serial,text,voice,consumers:new Set(),sent:false,timer:null};
       job.promise=new Promise((resolve,reject)=>{job.resolve=resolve;job.reject=reject;});
       pending.set(job.id,job);inflight.set(key,job);
       const release=()=>{if(inflight.get(key)===job)inflight.delete(key);};
       job.promise.then(release,release);
     }
-    job.priority = Math.min(job.priority, priority);
-    job.consumers++;
+    const consumer = { priority };
+    job.consumers.add(consumer);
     const result=new Promise((resolve,reject)=>{
       let settled=false;
       const finish=(callback,value)=>{
         if(settled)return;
-        settled=true;signal?.removeEventListener('abort',abort);job.consumers--;
+        settled=true;signal?.removeEventListener('abort',abort);job.consumers.delete(consumer);
         callback(value);
       };
       const abort=()=>{
         finish(reject,signal.reason || new Error('Narration cancelled.'));
-        if(!job.consumers && !job.sent) {
+        if(!job.consumers.size && !job.sent) {
           pending.delete(job.id);
           if(inflight.get(key)===job)inflight.delete(key);
           job.reject(signal.reason || new Error('Narration cancelled.'));
@@ -180,7 +186,10 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
     if(!(authorize ? authorize(req) : sameOrigin(req))){json(res,403,{error:'Open your private studio link to use narration.'});return true;}
     if(pathname==='/api/narration/status' && req.method==='GET') {
       if(!worker&&installed())start();
-      json(res,200,{ready:state==='ready',state,voices:config.voices,engine:'Kokoro · local neural voice',message:state==='ready'?'Ready':state==='loading'?'Warming up the local voice…':state==='not-installed'?'Run npm run voice:setup, then restart Sonora.':'The local voice could not start. Check the server log and restart.',maxCharacters:4000});return true;
+      const current = identity;
+      const assets = state === 'ready' ? await current.assets : null;
+      const backend = { build, assets: current === identity ? assets : null, instance: current?.instance };
+      json(res,200,{backend,ready:state==='ready',state,voices:config.voices,engine:'Kokoro · local neural voice',message:state==='ready'?'Ready':state==='loading'?'Warming up the local voice…':state==='not-installed'?'Run npm run voice:setup, then restart Sonora.':'The local voice could not start. Check the server log and restart.',maxCharacters:4000});return true;
     }
     if(pathname.startsWith('/api/narration/audio/') && ['GET','HEAD'].includes(req.method)){serveAudio(req,res,pathname);return true;}
     if(pathname==='/api/narration/render' && req.method==='POST') {
@@ -206,6 +215,6 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
     }
     json(res,404,{error:'Narration endpoint not found.'});return true;
   }
-  return {handle,generate,status(){if(!worker&&installed())start();return {ready:state==='ready',state,installed:installed()};},close(){clearTimeout(startupTimer);worker?.kill();}};
+  return { handle, generate, matchesReadyInstance: instance => state === 'ready' && identity.instance === instance, status(){if(!worker&&installed())start();return {ready:state==='ready',state,installed:installed()};},close(){clearTimeout(startupTimer);worker?.kill();}};
 }
 module.exports={createNarrationBackend};

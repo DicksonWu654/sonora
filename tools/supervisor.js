@@ -1,6 +1,7 @@
 const http = require('node:http');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { backendHeader, build, fingerprintAssets } = require('./narration/identity');
 
 const root = path.resolve(__dirname, '..');
 const serverPath = path.join(root, 'server.js');
@@ -39,7 +40,9 @@ function createSupervisor(options = {}) {
     env: { ...process.env, PORT: String(backendPort) },
     stdio: ['inherit', 'inherit', 'inherit', 'ipc']
   });
-  const adoptedBackend = {};
+  const needsFreePort = reason => Object.assign(new Error(
+    `Sonora backend port ${LOOPBACK}:${backendPort} is in use by ${reason}. Stop that process or change SONORA_BACKEND_PORT.`
+  ), { code: 'SONORA_BACKEND_CONFLICT' });
 
   let server = null;
   let backend = null;
@@ -52,7 +55,7 @@ function createSupervisor(options = {}) {
 
   function scheduleIdleCheck(delay = Math.max(1000, idleMs - (Date.now() - lastActivityAt))) {
     clearTimeout(idleTimer);
-    if (!backend || backend === adoptedBackend || closed) return;
+    if (!backend || backend.instance || closed) return;
     idleTimer = setTimeout(checkIdle, Math.max(1, delay));
     idleTimer.unref?.();
   }
@@ -85,15 +88,25 @@ function createSupervisor(options = {}) {
   }
 
   async function adoptBackend() {
+    let status;
     try {
-      const status = await requestJson('/api/narration/status', 1000);
-      if (status.engine !== 'Kokoro · local neural voice' || status.maxCharacters !== 4000
-        || !status.voices?.some(voice => voice.id === 'af_heart')) return false;
-    } catch {
-      return false;
+      status = await requestJson('/api/narration/status', 2500);
+    } catch (error) {
+      if (error.code === 'ECONNREFUSED') return false;
+      throw needsFreePort('an unverified service');
     }
+    const identity = status?.backend;
+    if (identity?.build !== build) {
+      throw needsFreePort('an incompatible build');
+    }
+    if (status.ready !== true || status.state !== 'ready') {
+      const reason = status.state === 'not-installed' ? 'a Sonora backend without installed voice assets' : 'a Sonora backend that is still warming up or failed to start';
+      throw needsFreePort(reason);
+    }
+    const assets = await fingerprintAssets().catch(() => null);
+    if (typeof identity.instance !== 'string' || !identity.instance || !assets || identity.assets !== assets) throw needsFreePort('a Sonora backend with different voice assets or configuration');
     if (closed) return false;
-    backend = adoptedBackend;
+    backend = { instance: identity.instance };
     console.log(`Sonora supervisor adopted the existing voice server on ${LOOPBACK}:${backendPort}.`);
     return true;
   }
@@ -164,7 +177,7 @@ function createSupervisor(options = {}) {
     if (!child) return;
     backend = null;
     clearTimeout(idleTimer);
-    if (child === adoptedBackend) return;
+    if (child.instance) return;
     stoppingPromise = new Promise(resolve => {
       let timer;
       const finish = () => {
@@ -188,7 +201,7 @@ function createSupervisor(options = {}) {
 
   async function checkIdle() {
     idleTimer = null;
-    if (!backend || backend === adoptedBackend || closed) return;
+    if (!backend || backend.instance || closed) return;
     if (activeRequests > 0 || Date.now() - lastActivityAt < idleMs) {
       scheduleIdleCheck();
       return;
@@ -203,7 +216,10 @@ function createSupervisor(options = {}) {
 
   function forward(req, res) {
     return new Promise(resolve => {
+      const target = backend;
       const headers = { ...req.headers, host: req.headers.host || `${host}:${port}` };
+      delete headers[backendHeader];
+      if (target?.instance) headers[backendHeader] = target.instance;
       const finish = () => {
         res.off('close', disconnect);
         req.off('aborted', disconnect);
@@ -214,13 +230,21 @@ function createSupervisor(options = {}) {
         finish();
       };
       const request = http.request({ host: LOOPBACK, port: backendPort, method: req.method, path: req.url, headers }, response => {
+        if (target?.instance && response.headers[backendHeader] !== target.instance) {
+          if (backend === target) backend = null;
+          response.destroy();
+          if (!res.destroyed) json(res, 503, { error: 'The adopted Sonora backend changed or is no longer ready. Retry to check the backend port.' });
+          finish();
+          return;
+        }
+        delete response.headers[backendHeader];
         res.writeHead(response.statusCode || 502, response.headers);
         response.pipe(res);
         response.on('end', finish);
         response.on('error', () => { res.destroy(); finish(); });
       });
       request.on('error', error => {
-        if (backend === adoptedBackend && ['ECONNREFUSED', 'ECONNRESET'].includes(error.code)) backend = null;
+        if (backend === target && target?.instance && ['ECONNREFUSED', 'ECONNRESET'].includes(error.code)) backend = null;
         if (!res.destroyed) {
           if (!res.headersSent) json(res, 503, { error: 'Sonora is starting. Try again in a moment.' });
           else res.destroy();
@@ -246,10 +270,11 @@ function createSupervisor(options = {}) {
     if (!passive) markActivity();
     try {
       await ensureBackend();
+      if (!backend) throw new Error('Sonora server stopped while starting.');
       await forward(req, res);
     } catch (error) {
       req.resume();
-      if (!res.headersSent) json(res, 503, { error: 'Sonora is starting. Try again in a moment.' });
+      if (!res.headersSent) json(res, 503, { error: error.code === 'SONORA_BACKEND_CONFLICT' ? error.message : 'Sonora is starting. Try again in a moment.' });
       console.error(`Sonora supervisor: ${error.message}`);
     } finally {
       activeRequests--;

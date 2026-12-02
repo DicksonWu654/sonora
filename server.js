@@ -5,12 +5,12 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { createNarrationBackend } = require('./tools/narration/backend');
 const voiceConfig = require('./tools/narration/config');
+const { backendHeader, dataDirectory: runtime } = require('./tools/narration/identity');
 const { extensionOrigin, extensionAccess, localRequest } = require('./tools/narration/extension-access');
 const { createBookJobs, atomicJson } = require('./tools/books/jobs');
 const { json, readJson, serveFile, rss } = require('./tools/books/http');
 
 const publicRoot = path.resolve(__dirname, 'public');
-const runtime = path.resolve(process.env.SONORA_DATA || path.join(__dirname, '.runtime'));
 const configFile = path.join(runtime, 'config.json');
 fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
 if (!fs.existsSync(configFile)) atomicJson(configFile, {
@@ -52,6 +52,14 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   try {
+    const expectedBackend = req.headers[backendHeader];
+    if (expectedBackend !== undefined) {
+      if (!narration.matchesReadyInstance(expectedBackend)) {
+        json(res, 503, { error: 'The adopted Sonora backend changed or is no longer ready.' });
+        return;
+      }
+      res.setHeader(backendHeader, expectedBackend);
+    }
     const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
     const extension = extensionAccess(req, pathname);
     if (extension) {
