@@ -2,7 +2,8 @@ const PDF_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.5.136/pdf.min.m
 const $ = id => document.getElementById(id);
 const { cleanText, chunksFor, openingChunksFor } = window.BookText;
 const speech = window.speechSynthesis;
-const audio = $('audio');
+const chapterPlayers = [$('audio'), $('audio-next')];
+let audio = chapterPlayers[0];
 const bookText = $('book-text');
 const readingScroll = $('reading-scroll');
 const chapterList = $('chapter-list');
@@ -337,16 +338,31 @@ function updateProgress() {
   else progress.value = 0;
 }
 
-function connectPlaybackOwnership() {
-  if (!connectPlaybackOwnership.connected) {
-    connectPlaybackOwnership.connected = true;
-    window.addEventListener('sonora-studio-pause', () => { if (state.phase === 'playing' || state.phase === 'pending') pausePlayback(); });
+function pauseLibraryPlayers(except) {
+  for (const player of $('job-list').querySelectorAll('audio')) {
+    if (player !== except && !player.paused) player.pause();
   }
-  if (state.phase !== 'playing') window.dispatchEvent(new Event('sonora-studio-playback'));
+}
+
+function claimStudioPlayback(player) {
+  pauseLibraryPlayers(player);
+  window.dispatchEvent(new Event('sonora-studio-playback'));
+}
+
+function connectPlaybackOwnership() {
+  window.addEventListener('sonora-studio-pause', () => {
+    pausePlayback();
+    pauseLibraryPlayers();
+  });
+  $('job-list').addEventListener('play', event => {
+    const player = event.target;
+    if (!(player instanceof HTMLAudioElement) || player.paused) return;
+    pausePlayback();
+    claimStudioPlayback(player);
+  }, true);
 }
 
 function setPlayback(phase, message) {
-  if ((phase === 'pending' || phase === 'playing') && state.phase !== 'pending') connectPlaybackOwnership();
   state.phase = phase;
   const status = $('voice-state');
   status.dataset.error = String(phase === 'error');
@@ -408,12 +424,46 @@ async function generatePassage(text, selectedVoice, priority, signal) {
   return data;
 }
 
-function renderRequest(index, priority) {
+async function preloadPassage(player, data, signal) {
+  const response = await fetch(data.audioUrl, { signal });
+  if (!response.ok) throw new Error('Could not load local audio. Retry this passage.');
+  const wav = await response.blob();
+  signal.throwIfAborted();
+  await new Promise((resolve, reject) => {
+    const finish = error => {
+      player.removeEventListener('canplay', ready);
+      player.removeEventListener('error', failed);
+      signal.removeEventListener('abort', aborted);
+      if (error) reject(error);
+      else resolve();
+    };
+    const ready = () => finish();
+    const failed = () => finish(new Error('Could not prepare local audio. Retry this passage.'));
+    const aborted = () => finish(signal.reason);
+    player.addEventListener('canplay', ready);
+    player.addEventListener('error', failed);
+    signal.addEventListener('abort', aborted);
+    player.src = URL.createObjectURL(wav);
+  });
+  return data;
+}
+
+function renderRequest(index, priority, player) {
   const controller = new AbortController();
-  const selectedVoice = voice.value;
-  const result = generatePassage(state.passages[index].text, selectedVoice, priority, controller.signal)
+  const { signal } = controller;
+  const result = generatePassage(state.passages[index].text, voice.value, priority, signal)
+    .then(data => preloadPassage(player, data, signal))
     .then(data => ({ data }), error => ({ error }));
-  return { index, controller, result };
+  return { index, player, controller, result };
+}
+
+function clearAudio(player) {
+  player.pause();
+  const source = player.getAttribute('src');
+  if (!source) return;
+  player.removeAttribute('src');
+  player.load();
+  URL.revokeObjectURL(source);
 }
 
 function stopPlayback(keepPrepared = false) {
@@ -428,36 +478,49 @@ function stopPlayback(keepPrepared = false) {
   state.utterance = null;
   state.engine = null;
   state.words = [];
-  audio.pause();
-  if (audio.hasAttribute('src')) {
-    audio.removeAttribute('src');
-    audio.load();
+  for (const player of chapterPlayers) {
+    if (player !== state.prefetched?.player) clearAudio(player);
   }
   highlight('sonora-word');
   highlight('sonora-passage');
 }
 
-async function playLocal(generation) {
-  let request = state.prefetched;
+async function playLocal(generation, bufferOpening) {
+  const prepared = state.prefetched;
   state.prefetched = null;
-  if (request && request.index !== state.passage) {
-    request.controller.abort();
+  const index = state.passage;
+  let request = prepared;
+  if (prepared && prepared.index !== index) {
+    prepared.controller.abort();
+    clearAudio(prepared.player);
     request = null;
   }
-  request ||= renderRequest(state.passage, 0);
+  request ||= renderRequest(index, 0, audio);
   state.pending = request;
+  if (index + 1 < state.passages.length) {
+    const standby = chapterPlayers.find(player => player !== request.player);
+    state.prefetched = renderRequest(index + 1, 2, standby);
+  }
   checkVoice();
-  const { data, error } = await request.result;
+  let result = await request.result;
   if (generation !== state.generation) return;
-  state.pending = null;
-  if (error) return playbackError(error, generation);
+  if (result.error && request === prepared) {
+    clearAudio(request.player);
+    request = renderRequest(index, 0, request.player);
+    state.pending = request;
+    result = await request.result;
+  }
+  if (generation !== state.generation) return;
+  if (result.error) return playbackError(result.error, generation);
+  if (bufferOpening) await state.prefetched?.result;
+  if (generation !== state.generation) return;
   try {
-    state.words = data.words || [];
-    audio.src = data.audioUrl;
+    audio = request.player;
+    state.words = result.data.words || [];
     await audio.play();
     if (generation !== state.generation) return;
+    state.pending = null;
     setPlayback('playing');
-    if (state.passage + 1 < state.passages.length) state.prefetched = renderRequest(state.passage + 1, 2);
   } catch (error) {
     playbackError(error, generation);
   }
@@ -489,8 +552,9 @@ function playBrowser(generation) {
   speech.speak(utterance);
 }
 
-async function startPlayback() {
+async function startPlayback(joining = false) {
   if (!state.passages[state.passage]) return;
+  if (!joining) claimStudioPlayback();
   const generation = state.generation;
   if (state.phase === 'paused' && state.engine) {
     try {
@@ -510,7 +574,7 @@ async function startPlayback() {
   markPassage();
   savePosition();
   if (state.engine === 'browser') playBrowser(generation);
-  else await playLocal(generation);
+  else await playLocal(generation, !joining);
 }
 
 function pausePlayback() {
@@ -538,7 +602,7 @@ function selectPassage(index, { reveal = false, play = false, keepPrepared = fal
   savePosition();
   if (index || notice || play) markPassage();
   if (reveal) revealPassage();
-  if (play) startPlayback();
+  if (play) startPlayback(keepPrepared);
 }
 
 function movePassage(direction) {
@@ -583,7 +647,7 @@ function setSpeed(rate) {
   $('speed-label').textContent = label;
   $('speed-label').setAttribute('aria-label', `Playback speed, ${label}`);
   for (const button of presets) button.setAttribute('aria-pressed', String(Number(button.dataset.rate) === rate));
-  audio.defaultPlaybackRate = audio.playbackRate = rate;
+  for (const player of chapterPlayers) player.defaultPlaybackRate = player.playbackRate = rate;
   store('sonora.reader.rate', rate);
 
   if (state.engine === 'browser') {
@@ -759,16 +823,20 @@ voice.addEventListener('change', () => {
   if (phase === 'pending') startPlayback();
   else setPlayback(phase === 'idle' ? 'idle' : 'paused');
 });
-audio.addEventListener('timeupdate', () => {
-  if (state.engine !== 'local' || state.phase !== 'playing') return;
-  updateProgress();
-  const word = state.words.find(word => audio.currentTime >= word.start && audio.currentTime < word.end);
-  markWord(word?.textOffset, word?.length);
-});
-audio.addEventListener('ended', () => { if (state.engine === 'local') finishPassage(); });
-audio.addEventListener('error', () => {
-  if (state.engine === 'local' && audio.error) playbackError(new Error('Could not play local audio. Retry this passage.'), state.generation);
-});
+for (const player of chapterPlayers) {
+  player.addEventListener('timeupdate', () => {
+    if (player !== audio || state.engine !== 'local' || state.phase !== 'playing') return;
+    updateProgress();
+    const word = state.words.find(word => audio.currentTime >= word.start && audio.currentTime < word.end);
+    markWord(word?.textOffset, word?.length);
+  });
+  player.addEventListener('ended', () => { if (player === audio && state.engine === 'local') finishPassage(); });
+  player.addEventListener('error', () => {
+    if (player === audio && state.engine === 'local' && state.phase === 'playing' && audio.error) {
+      playbackError(new Error('Could not play local audio. Retry this passage.'), state.generation);
+    }
+  });
+}
 $('speed-range').addEventListener('input', event => setSpeed(Number(event.target.value)));
 presets.forEach(button => button.addEventListener('click', () => {
   setSpeed(Number(button.dataset.rate));
@@ -789,6 +857,7 @@ $('theme-btn').addEventListener('click', () => {
 });
 window.addEventListener('pagehide', () => {
   stopPlayback();
+  pauseLibraryPlayers();
   if (state.book) setPlayback('idle', 'Saved passage');
   clearTimeout(state.statusTimer);
 });
@@ -797,5 +866,6 @@ systemTheme.addEventListener('change', followSystemTheme);
 followSystemTheme();
 setSpeed(Number(stored('sonora.reader.rate')) || 1);
 updateBrowserVoice();
+connectPlaybackOwnership();
 checkVoice();
 setInterval(() => { if (library.open) refreshJobs(); }, 3000);
