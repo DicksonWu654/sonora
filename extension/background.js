@@ -28,6 +28,26 @@ function validPosition(record) {
 }
 const ownerLoaded = chrome.storage.session?.get('sonoraPlaybackOwner').then(saved => { if (!playbackOwner) playbackOwner = saved.sonoraPlaybackOwner || null; }).catch(() => {}) || Promise.resolve();
 const documentKey = sender => `${sender.tab?.id ?? 'reader'}:${sender.documentId || sender.frameId || 0}:`;
+function sendPlaybackMessage(owner, message) {
+  const target = owner.documentId ? { documentId: owner.documentId } : { frameId: owner.frameId || 0 };
+  return chrome.tabs.sendMessage(owner.tab.id, { ...message, studio: owner.studio === true }, target);
+}
+async function hasActivePlaybackConflict(sender) {
+  const owner = playbackOwner;
+  if (owner?.tab?.id === undefined || (owner.studio && documentKey(owner) === documentKey(sender))) return false;
+  let timer;
+  try {
+    const response = await Promise.race([
+      sendPlaybackMessage(owner, { type: 'sonora-playback-active' }),
+      new Promise(resolve => { timer = setTimeout(resolve, 300); })
+    ]);
+    return playbackOwner === owner && response?.active === true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 function cancelDocument(prefix) {
   for (const [key, controller] of renderControllers) if (key.startsWith(prefix)) controller.abort(new Error('Sonora document closed; render cancelled.'));
   if (playbackOwner && documentKey(playbackOwner).startsWith(prefix)) {
@@ -332,12 +352,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     ownershipWrites = ownershipWrites.catch(() => {}).then(async () => {
       await Promise.all([readersLoaded, ownerLoaded]);
       const studio = message.player === 'studio';
-      if (studio) {
-        const url = new URL(sender.url);
-        if (sender.frameId !== 0 || url.origin !== await serverUrl()) {
-          sendResponse({ ok: false, error: 'The studio playback bridge is limited to the configured local reader.' });
-          return;
-        }
+      if (studio && (sender.frameId !== 0 || !validation.matchesStudioOrigin(sender.url, await serverUrl()))) {
+        const pause = await hasActivePlaybackConflict(sender);
+        sendResponse({ ok: false, error: 'The studio playback bridge is limited to the configured local reader.', data: { pause } });
+        return;
       }
       const selected = tabReaders.get(sender.tab?.id);
       if (!studio && selected && !sameReader(selected, sender)) {
@@ -350,9 +368,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       playbackOwner = owner;
       chrome.storage.session?.set({ sonoraPlaybackOwner: owner }).catch(() => {});
       if (previous?.tab?.id !== undefined && (documentKey(previous) !== documentKey(owner) || previous.studio !== studio)) {
-        const target = previous.documentId ? { documentId: previous.documentId } : { frameId: previous.frameId || 0 };
         if (previous.tab.id === owner.tab?.id && !previous.studio && !studio) await disposeReader(previous);
-        else try { await chrome.tabs.sendMessage(previous.tab.id, { type: 'sonora-pause-playback', studio: previous.studio === true, nextStudio: studio }, target); } catch {}
+        else try { await sendPlaybackMessage(previous, { type: 'sonora-pause-playback', nextStudio: studio }); } catch {}
       }
       sendResponse({ ok: true, data: { owned: playbackOwner === owner } });
     }).catch(error => sendResponse({ ok: false, error: error.message }));

@@ -8,11 +8,12 @@
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
+    "http://[::1]/*",
     "https://docs.google.com/*"
   ],
   "content_scripts": [
     {
-      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "matches": ["http://127.0.0.1/*", "http://localhost/*", "http://[::1]/*"],
       "js": ["studio-bridge.js"],
       "run_at": "document_start"
     },

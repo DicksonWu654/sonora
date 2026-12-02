@@ -1193,6 +1193,10 @@
     return true;
   }
   const renderReadyListener = (payload, sender, respond) => {
+    if (payload?.type === 'sonora-playback-active' && !payload.studio) {
+      respond?.({ active: !state.closed && state.playing });
+      return false;
+    }
     if (payload?.type === 'sonora-dispose-reader' && !state.closed) {
       els.close.click();
       respond?.({ok: true});

@@ -19,6 +19,12 @@
     }
   }
 
+  function matchesStudioOrigin(value, base) {
+    if (!URL.canParse(value)) return false;
+    const url = new URL(value);
+    return url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname) && url.port === new URL(base).port;
+  }
+
   function audioUrlFor(base, value) {
     let baseUrl;
     let audioUrl;
@@ -39,5 +45,5 @@
     return !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(value);
   }
 
-  return { DEFAULT_SERVER, normalizeServerUrl, audioUrlFor, validRenderText };
+  return { DEFAULT_SERVER, normalizeServerUrl, matchesStudioOrigin, audioUrlFor, validRenderText };
 });

@@ -5,12 +5,19 @@
     const attempt = ++claim;
     try {
       const result = await chrome.runtime.sendMessage({ type: 'sonora-claim-playback', player: 'studio' });
-      if (result?.ok && result.data?.owned) return;
+      if (attempt === claim && result?.data?.pause === true) pause();
     } catch {}
-    if (attempt === claim) pause();
   });
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (message?.type !== 'sonora-pause-playback' || !message.studio) return;
+    if (!message?.studio) return;
+    if (message.type === 'sonora-playback-active') {
+      const speech = window.speechSynthesis;
+      const active = Boolean(speech?.speaking && !speech.paused)
+        || Array.from(document.querySelectorAll('#audio, #audio-next, #job-list audio')).some(player => !player.paused && !player.ended);
+      respond({ active });
+      return;
+    }
+    if (message.type !== 'sonora-pause-playback') return;
     claim++;
     pause();
     respond({ ok: true });
