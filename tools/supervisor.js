@@ -34,11 +34,12 @@ function createSupervisor(options = {}) {
   const idleMs = options.idleMs ?? positiveInteger(process.env.SONORA_IDLE_MS, DEFAULT_IDLE_MS);
   const activeJobCheckMs = options.activeJobCheckMs ?? positiveInteger(process.env.SONORA_ACTIVE_JOB_CHECK_MS, DEFAULT_ACTIVE_JOB_CHECK_MS);
   if (backendPort === port) throw new Error('SONORA_BACKEND_PORT must differ from PORT.');
-  const spawnBackend = options.spawnBackend || (childPort => spawn(process.execPath, [serverPath], {
+  const spawnBackend = () => spawn(process.execPath, [serverPath], {
     cwd: root,
-    env: { ...process.env, PORT: String(childPort) },
-    stdio: 'inherit'
-  }));
+    env: { ...process.env, PORT: String(backendPort) },
+    stdio: ['inherit', 'inherit', 'inherit', 'ipc']
+  });
+  const adoptedBackend = {};
 
   let server = null;
   let backend = null;
@@ -51,7 +52,7 @@ function createSupervisor(options = {}) {
 
   function scheduleIdleCheck(delay = Math.max(1000, idleMs - (Date.now() - lastActivityAt))) {
     clearTimeout(idleTimer);
-    if (!backend || closed) return;
+    if (!backend || backend === adoptedBackend || closed) return;
     idleTimer = setTimeout(checkIdle, Math.max(1, delay));
     idleTimer.unref?.();
   }
@@ -63,70 +64,76 @@ function createSupervisor(options = {}) {
 
   function waitForBackend(child) {
     return new Promise((resolve, reject) => {
-      const startedAt = Date.now();
-      let timer;
-      let settled = false;
-
-      const finish = (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        child.off?.('exit', onExit);
-        child.off?.('error', onError);
-        error ? reject(error) : resolve();
-      };
+      const timer = setTimeout(() => finish(new Error('Sonora server did not start within 15 seconds.')), 15000);
       const onExit = () => finish(new Error('Sonora server stopped while starting.'));
       const onError = error => finish(error);
-      const retry = () => {
-        if (settled) return;
-        if (Date.now() - startedAt >= 15000) {
-          finish(new Error('Sonora server did not start within 15 seconds.'));
-          return;
-        }
-        const request = http.get({ host: LOOPBACK, port: backendPort, path: '/api/narration/status', headers: { host: `${LOOPBACK}:${backendPort}` } }, response => {
-          response.resume();
-          if (response.statusCode === 200) finish();
-          else timer = setTimeout(retry, 100);
-        });
-        request.on('error', () => { timer = setTimeout(retry, 100); });
+      const onMessage = message => {
+        if (message?.type === 'sonora-listening' && message.port === backendPort) finish();
+        if (message?.type === 'sonora-listen-error') finish(Object.assign(new Error(message.message), { code: message.code }));
       };
-
-      child.once?.('exit', onExit);
-      child.once?.('error', onError);
-      retry();
+      function finish(error) {
+        clearTimeout(timer);
+        child.off('exit', onExit);
+        child.off('error', onError);
+        child.off('message', onMessage);
+        error ? reject(error) : resolve();
+      }
+      child.once('exit', onExit);
+      child.once('error', onError);
+      child.on('message', onMessage);
     });
   }
 
-  async function ensureBackend() {
-    if (stoppingPromise) await stoppingPromise;
-    if (startPromise) return startPromise;
-    if (backend && backend.exitCode == null && !backend.killed) return;
+  async function adoptBackend() {
+    try {
+      const status = await requestJson('/api/narration/status', 1000);
+      if (status.engine !== 'Kokoro · local neural voice' || status.maxCharacters !== 4000
+        || !status.voices?.some(voice => voice.id === 'af_heart')) return false;
+    } catch {
+      return false;
+    }
+    if (closed) return false;
+    backend = adoptedBackend;
+    console.log(`Sonora supervisor adopted the existing voice server on ${LOOPBACK}:${backendPort}.`);
+    return true;
+  }
 
-    const child = spawnBackend(backendPort);
+  async function startBackend() {
+    if (await adoptBackend()) return;
+    if (closed) throw new Error('Sonora supervisor is closing.');
+    const child = spawnBackend();
     backend = child;
-    child.once?.('exit', () => {
+    child.once('exit', () => {
       if (backend === child) {
         backend = null;
         scheduleIdleCheck();
       }
     });
-    startPromise = waitForBackend(child).catch(error => {
+    try {
+      await waitForBackend(child);
+    } catch (error) {
       if (backend === child) backend = null;
-      try { child.kill(); } catch { /* The child may already be gone. */ }
-      console.error(`Sonora server: ${error.message}`);
+      child.kill();
+      if (error.code === 'EADDRINUSE' && await adoptBackend()) return;
       throw error;
-    }).finally(() => {
-      startPromise = null;
-    });
+    }
+  }
+
+  async function ensureBackend() {
+    if (stoppingPromise) await stoppingPromise;
+    if (startPromise) return startPromise;
+    if (backend) return;
+    startPromise = startBackend().finally(() => { startPromise = null; });
     return startPromise;
   }
 
-  function requestJson(pathname) {
+  function requestJson(pathname, timeout = 5000) {
     return new Promise((resolve, reject) => {
       const request = http.get({ host: LOOPBACK, port: backendPort, path: pathname, headers: { host: `${LOOPBACK}:${backendPort}` } }, response => {
         let body = '';
         response.setEncoding('utf8');
         response.on('data', chunk => { body += chunk; });
+        response.on('error', reject);
         response.on('end', () => {
           if (response.statusCode !== 200) {
             reject(new Error(`Sonora server returned ${response.statusCode}.`));
@@ -136,6 +143,7 @@ function createSupervisor(options = {}) {
           catch { reject(new Error('Sonora server returned invalid JSON.')); }
         });
       });
+      request.setTimeout(timeout, () => request.destroy(new Error('Sonora server did not respond.')));
       request.on('error', reject);
     });
   }
@@ -145,8 +153,6 @@ function createSupervisor(options = {}) {
       const data = await requestJson('/api/books');
       return Array.isArray(data.jobs) && data.jobs.some(job => ACTIVE_JOB_STATES.has(job?.state));
     } catch (error) {
-      // If the state check fails, leave the worker alive. A transient failure
-      // must never interrupt a durable book conversion.
       console.error(`Sonora idle check: ${error.message}`);
       return true;
     }
@@ -158,6 +164,7 @@ function createSupervisor(options = {}) {
     if (!child) return;
     backend = null;
     clearTimeout(idleTimer);
+    if (child === adoptedBackend) return;
     stoppingPromise = new Promise(resolve => {
       let timer;
       const finish = () => {
@@ -169,7 +176,7 @@ function createSupervisor(options = {}) {
       try { child.kill('SIGTERM'); }
       catch { finish(); return; }
       timer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* The child may already be gone. */ }
+        try { child.kill('SIGKILL'); } catch {}
         finish();
       }, 3000);
       timer.unref?.();
@@ -181,7 +188,7 @@ function createSupervisor(options = {}) {
 
   async function checkIdle() {
     idleTimer = null;
-    if (!backend || closed) return;
+    if (!backend || backend === adoptedBackend || closed) return;
     if (activeRequests > 0 || Date.now() - lastActivityAt < idleMs) {
       scheduleIdleCheck();
       return;
@@ -213,6 +220,7 @@ function createSupervisor(options = {}) {
         response.on('error', () => { res.destroy(); finish(); });
       });
       request.on('error', error => {
+        if (backend === adoptedBackend && ['ECONNREFUSED', 'ECONNRESET'].includes(error.code)) backend = null;
         if (!res.destroyed) {
           if (!res.headersSent) json(res, 503, { error: 'Sonora is starting. Try again in a moment.' });
           else res.destroy();
@@ -228,8 +236,6 @@ function createSupervisor(options = {}) {
   }
 
   async function handle(req, res) {
-    // Library progress is passive observation, including polls from idle tabs.
-    // Do not renew the owner's idle window or wake an already sleeping model.
     const passive = req.method === 'GET' && req.url.split('?')[0] === '/api/books';
     if (passive && (!backend || stoppingPromise)) {
       req.resume();
@@ -247,7 +253,6 @@ function createSupervisor(options = {}) {
       console.error(`Sonora supervisor: ${error.message}`);
     } finally {
       activeRequests--;
-      // Repeated progress polls must not postpone an existing idle/job check.
       if (!passive || !idleTimer) scheduleIdleCheck();
     }
   }
@@ -266,6 +271,7 @@ function createSupervisor(options = {}) {
     if (closed) return;
     closed = true;
     clearTimeout(idleTimer);
+    await startPromise?.catch(() => {});
     await stopBackend();
     if (server) await new Promise(resolve => server.close(resolve));
     server = null;

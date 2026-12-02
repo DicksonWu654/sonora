@@ -112,8 +112,22 @@ const server = http.createServer(async (req, res) => {
 });
 server.requestTimeout = 120000;
 const port = Number(process.env.PORT || 8787);
-server.listen(port, '127.0.0.1', () => console.log(`Sonora listening at http://127.0.0.1:${port}`));
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
-  jobs.close(); narration.close(); server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000).unref();
+function shutdown(code = 0) {
+  jobs.close();
+  narration.close();
+  server.close(() => process.exit(code));
+  setTimeout(() => process.exit(code), 3000).unref();
+}
+server.on('error', error => {
+  if (process.connected) {
+    process.send({ type: 'sonora-listen-error', code: error.code, message: error.message }, () => shutdown(1));
+  } else {
+    console.error(error.message);
+    shutdown(1);
+  }
 });
+server.listen(port, '127.0.0.1', () => {
+  if (process.connected) process.send({ type: 'sonora-listening', port });
+  console.log(`Sonora listening at http://127.0.0.1:${port}`);
+});
+for (const signal of ['SIGINT', 'SIGTERM', 'disconnect']) process.once(signal, () => shutdown());

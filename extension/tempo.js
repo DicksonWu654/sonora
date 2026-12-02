@@ -1,6 +1,4 @@
 (function (root) {
-  // Waveform-similarity overlap-add: change duration by skipping/repeating
-  // aligned windows, never by resampling (which changes the voice's pitch).
   function stretch(channels, sampleRate, rate) {
     if (!Number.isFinite(rate) || rate < 0.5 || rate > 3) throw new Error('Invalid playback speed.');
     const length = channels[0]?.length || 0;
@@ -20,7 +18,6 @@
       let chosen = Math.max(0, Math.min(length - 1, expected));
       let best = -Infinity;
       const count = Math.min(overlap, outputLength - at);
-      // Coarse search then sample-accurate refinement keeps long passages fast.
       const score = candidate => {
         let dot = 0, energy = 1e-12;
         for (let i = 0; i < count; i += 4) {
@@ -51,7 +48,24 @@
     }
     return output;
   }
-  const api = { stretch };
+  function speechRange(samples, sampleRate) {
+    const frame = Math.max(1, Math.round(sampleRate * 0.005));
+    const search = Math.min(sampleRate, samples.length);
+    const minimumEnergy = frame * 0.001 ** 2;
+    function edge(direction) {
+      for (let offset = 0; offset + frame <= search; offset += frame) {
+        const start = direction > 0 ? offset : samples.length - offset - frame;
+        let energy = 0;
+        for (let i = start; i < start + frame; i++) energy += samples[i] ** 2;
+        if (energy > minimumEnergy) return offset;
+      }
+      return 0;
+    }
+    const start = edge(1);
+    const end = samples.length - edge(-1);
+    return start < end ? { start, end } : { start: 0, end: samples.length };
+  }
+  const api = { stretch, speechRange };
   if (typeof module !== 'undefined') module.exports = api;
   else root.SonoraTempo = api;
 })(globalThis);

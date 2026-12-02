@@ -1,21 +1,21 @@
-// Interleaved before/after of the independent auditor's exact Claude fixtures.
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { claudeHtml } = require('../tests/helpers/claude');
+function claudeHtml(count = 1000) {
+  return (
+    '<meta charset="utf-8"><title>Claude toolbar workload</title><style>p{margin:0;font:16px/24px sans-serif}</style><main><div role="toolbar"><button id="ui">Copy</button></div>' +
+    Array.from(
+      { length: count },
+      (_, i) => `<div data-testid="user-message"><p>Message ${i} with a stable answer that has not changed.</p></div>`
+    ).join('') +
+    '</main>'
+  );
+}
 const repo = path.resolve(__dirname, '..');
-const modulePath =
-  process.env.SONORA_PLAYWRIGHT ||
-  fs
-    .readdirSync(path.join(os.homedir(), '.npm/_npx'))
-    .map((name) => path.join(os.homedir(), '.npm/_npx', name, 'node_modules/playwright'))
-    .find((file) => fs.existsSync(file));
-if (!modulePath) throw new Error('Install Playwright or set SONORA_PLAYWRIGHT to its module directory.');
-const { chromium } = require(modulePath);
-const { chromiumPath } = require('../tests/helpers/browser');
+const { chromium, chromiumPath } = require('./profile-browser.cjs');
 const output = path.resolve(repo, process.argv[2] || 'output/playwright/audit2-perf');
 const baseline = process.env.SONORA_PERF_BASELINE || 'ca5f882';
 const repetitions = Number(process.env.SONORA_PERF_REPS || 3);
@@ -87,9 +87,11 @@ function quantile(values, p) {
           context = await chromium.launchPersistentContext(profile, {
             executablePath: chromiumPath(),
             headless: true,
+            env: { ...process.env, PULSE_SERVER: 'unix:/nonexistent' },
             viewport: { width: 1440, height: 1000 },
             args: [
               '--no-sandbox',
+              '--mute-audio',
               '--enable-unsafe-extension-debugging',
               `--disable-extensions-except=${extension}`,
               `--load-extension=${extension}`

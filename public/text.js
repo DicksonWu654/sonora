@@ -1,7 +1,6 @@
 (function (root) {
   function cleanText(text) {
     const normalized = String(text).toWellFormed().normalize('NFKC');
-    // Avoid copying already clean prose/code at every queue and DOM refresh.
     if (/^[\x20-\x7e\n]*$/.test(normalized) && normalized.trim() === normalized && !/ {2,}| \n|\n |\n{3,}/.test(normalized)) return normalized;
     return normalized
       .replace(/\r\n?/g, '\n')
@@ -15,7 +14,6 @@
     while (rest.length > limit) {
       const window = rest.slice(0, limit + 1);
       let cut = 0;
-      // Prefer complete paragraphs and sentences, but always enforce a hard cap.
       for (const match of window.matchAll(/\n\n|[.!?…]["'”’)]*\s+/g)) {
         const end = match.index + match[0].length;
         if (end <= limit && end >= limit * .4) cut = end;
@@ -26,7 +24,6 @@
         }
       }
       if (!cut) cut = limit;
-      // Never split a surrogate pair, even in a long word without whitespace.
       if (/[\ud800-\udbff]/.test(rest[cut - 1])) cut--;
       const piece = rest.slice(0, cut).trim();
       if (piece) pieces.push(piece);
@@ -35,30 +32,52 @@
     if (rest) pieces.push(rest);
     return pieces;
   }
-  // Interactive playback gets a short opening without changing durable book chunks.
+  const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
+  const PROSE_LIMIT = 4000;
+  function prosePart(text, opening = false, limit = PROSE_LIMIT) {
+    const head = text.slice(0, limit + 1);
+    const target = Math.min(600, limit);
+    let sentence = 0;
+    for (const { segment, index } of sentences.segment(head)) {
+      const end = index + segment.trimEnd().length;
+      if (end > limit || end === head.length && head.length < text.length) break;
+      if (sentence && end > target) return head.slice(0, sentence);
+      if (opening || end >= target) {
+        if (end <= 1000) return head.slice(0, end);
+        sentence = end;
+        break;
+      }
+      sentence = end;
+    }
+    if (sentence && sentence <= target) return head.slice(0, sentence);
+    const bound = Math.min(sentence || limit, limit);
+    let clause = 0;
+    for (const match of head.slice(0, bound + 1).matchAll(/(?:[;:—]|,(?=\s+(?:and|but|or|nor|so|yet|for|because|which|while|although|when|whereas)\b))["'”’)\]]*(?=\s)/giu)) {
+      const end = match.index + match[0].length;
+      if (end > bound) break;
+      if (end >= 160) {
+        if (clause >= 320 && end > 750) break;
+        clause = end;
+      }
+    }
+    if (clause) return head.slice(0, clause);
+    if (sentence) return head.slice(0, sentence);
+    if (text.length <= limit) return text;
+    let cut = 0;
+    for (const match of head.matchAll(/\s+/gu)) {
+      if (match.index > 0) cut = match.index;
+    }
+    if (!cut) cut = limit - Number(/[\ud800-\udbff]/u.test(head[limit - 1]));
+    return head.slice(0, cut);
+  }
   function openingChunksFor(text, limit = 1200) {
     if (!Number.isInteger(limit) || limit < 32) throw new Error('Invalid passage limit.');
     const normalized = cleanText(text);
     if (!normalized) return [];
-    let end = Math.min(limit, normalized.length);
-    if (/[\ud800-\udbff]/.test(normalized[end - 1])) end--;
-    const head = normalized.slice(0, end);
-    const sentence = /[.!?…]["'”’)\]]*(?=\s|$)/u.exec(head);
-    let cut = sentence ? sentence.index + sentence[0].length : end;
-    const wordLimit = sentence ? 25 : 20;
-    let words = 0;
-    for (const word of head.matchAll(/\S+/gu)) {
-      if (++words === wordLimit) { cut = Math.min(cut, word.index + word[0].length); break; }
-    }
-    // With fewer words and a hard character limit, prefer an intact last word.
-    if (end < normalized.length && !/\s/u.test(normalized[end]) && cut === end) {
-      const boundary = head.search(/\s+\S*$/u);
-      if (boundary > 0) cut = boundary;
-    }
-    const opening = normalized.slice(0, cut).trimEnd();
+    const opening = prosePart(normalized, true, limit);
     return [opening, ...chunksFor(normalized.slice(opening.length), limit)];
   }
-  const api = { cleanText, chunksFor, openingChunksFor };
+  const api = { cleanText, chunksFor, openingChunksFor, prosePart, PROSE_LIMIT };
   if (typeof module !== 'undefined') module.exports = api;
   else root.BookText = api;
 })(globalThis);

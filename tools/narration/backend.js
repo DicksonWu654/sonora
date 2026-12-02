@@ -77,7 +77,10 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
   }
   function pump() {
     if(activeJob || !worker || state !== 'ready') return;
-    const job=pending.values().next().value;
+    let job;
+    for (const waiting of pending.values()) {
+      if (!job || waiting.priority < job.priority) job = waiting;
+    }
     if(!job) return;
     activeJob=job;job.sent=true;
     job.timer=setTimeout(()=>{if(pending.has(job.id))worker?.kill();},180000);
@@ -100,7 +103,7 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
       if(signal?.aborted)abort();
     });
   }
-  async function generate(text,voice,{signal} = {}) {
+  async function generate(text,voice,{signal,priority = 2} = {}) {
     signal?.throwIfAborted();
     const key=keyFor(text,voice);
     const cached=await readCache(key,text,voice);
@@ -112,14 +115,13 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
     let job=inflight.get(key);
     if(!job) {
       if(pending.size >= 6) throw Object.assign(new Error('The local voice queue is full. Please wait for the current passage.'),{status:429});
-      job={id:++serial,text,voice,consumers:0,sent:false,timer:null};
+      job={id:++serial,text,voice,priority,consumers:0,sent:false,timer:null};
       job.promise=new Promise((resolve,reject)=>{job.resolve=resolve;job.reject=reject;});
       pending.set(job.id,job);inflight.set(key,job);
       const release=()=>{if(inflight.get(key)===job)inflight.delete(key);};
       job.promise.then(release,release);
     }
-    // Only one request enters the Python pipe at a time. Disconnected readers
-    // release queued jobs; a shared request still needed by a book stays alive.
+    job.priority = Math.min(job.priority, priority);
     job.consumers++;
     const result=new Promise((resolve,reject)=>{
       let settled=false;
@@ -175,7 +177,6 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
   }
   async function handle(req,res,pathname) {
     if(!pathname.startsWith('/api/narration/'))return false;
-    // The local inference service is never exposed to another host or website.
     if(!(authorize ? authorize(req) : sameOrigin(req))){json(res,403,{error:'Open your private studio link to use narration.'});return true;}
     if(pathname==='/api/narration/status' && req.method==='GET') {
       if(!worker&&installed())start();
@@ -196,7 +197,8 @@ function createNarrationBackend({authorize,readyTimeoutMs = 120000} = {}) {
         res.on('close',disconnect);
         try {
           if(res.destroyed)disconnect();
-          const result=await generate(input.text,voice,{signal:controller.signal});
+          const priority = Number.isInteger(input.priority) ? Math.max(0, Math.min(8, input.priority)) : 0;
+          const result=await generate(input.text,voice,{signal:controller.signal,priority});
           if(!res.destroyed)json(res,200,result);
         } finally {res.removeListener('close',disconnect);}
       }catch(error){if(!res.destroyed)json(res,error.status||500,{error:error.status?error.message:'Could not render this passage.'});}

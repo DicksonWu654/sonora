@@ -1,4 +1,3 @@
-"""Persistent local Kokoro worker. stdout is JSON-lines; diagnostics use stderr."""
 import os, sys, json, re, time, hashlib, unicodedata, struct, math, tempfile
 from pathlib import Path
 from audio_cache import AudioCache
@@ -9,9 +8,8 @@ CACHE = HOME / 'narration-audio'
 CACHE_STORE = AudioCache(CACHE)
 CACHE_STORE.prune(force=True)
 REVISION = 'f3ff3571791e39611d31c381e3a41a3af07b4987'
-VERSION = 'kokoro-0.9.4-books-2'
+VERSION = 'kokoro-0.9.4-books-3'
 VOICES = ('af_heart', 'af_bella')
-# The installed model and language assets must suffice; ordinary listening never downloads.
 os.environ['HF_HUB_OFFLINE'] = '1'
 os.environ['TRANSFORMERS_OFFLINE'] = '1'
 os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
@@ -55,7 +53,6 @@ def canonical(text):
         positions.extend([i] * len(normalized))
     return out, positions
 
-# Replace pronunciation only: displayed text and source offsets stay unchanged.
 PRONUNCIATIONS = {'nm':'nanometers', 'µm':'micrometers', 'μm':'micrometers', 'GHz':'gigahertz', 'MHz':'megahertz', 'kHz':'kilohertz', 'SiO₂':'silicon dioxide', 'SiO2':'silicon dioxide'}
 pronunciation_cache = {}
 def prepare_tokens(text):
@@ -70,8 +67,6 @@ def prepare_tokens(text):
             begin, end = positions[at], positions[at + len(key) - 1] + 1
             locations[id(token)] = (utf16_len(text[:begin]), utf16_len(text[begin:end]))
             cursor = at + len(key)
-        # G2P may normalize punctuation or abbreviations. Missing highlight
-        # offsets must not prevent synthesis of the original tokens.
         spoken = PRONUNCIATIONS.get(token.text)
         if not spoken and re.fullmatch(r'\d+(?:\.\d+)?[–−]\d+(?:\.\d+)?%?', token.text):
             spoken = re.sub('[–−]', ' to ', token.text)
@@ -84,8 +79,6 @@ def prepare_tokens(text):
     return tokens, locations
 
 def speech_batches(tokens):
-    # Numeric/unit expansion can overflow an upstream chunk. Keep the original
-    # tokens (and their source offsets), but give such passages a smaller budget.
     if all(len(phonemes) <= 510 for _, phonemes, _ in pipeline.en_tokenize(tokens)):
         return [tokens]
     batches, current, size = [], [], 0
@@ -103,7 +96,6 @@ def speech_batches(tokens):
     return batches
 
 def _read_cache(key, text, voice):
-    """A damaged/interrupted cache entry is a miss, never a permanent error."""
     try:
         with CACHE_STORE.open(key, '.wav') as file:
             size = os.fstat(file.fileno()).st_size
@@ -152,6 +144,17 @@ def render(text, voice):
             CACHE_STORE.prune()
         return result
 
+def speech_range(audio):
+    frame = 120
+    count = min(24000, len(audio)) // frame * frame
+    if not count:
+        return 0, len(audio)
+    leading = np.flatnonzero(np.mean(audio[:count].reshape(-1, frame) ** 2, axis=1) > 0.001 ** 2)
+    trailing = np.flatnonzero(np.mean(audio[-count:].reshape(-1, frame) ** 2, axis=1) > 0.001 ** 2)
+    first = max(0, int(leading[0]) * frame - 144) if leading.size else 0
+    last = len(audio) - count + (int(trailing[-1]) + 1) * frame + 216 if trailing.size else len(audio)
+    return (first, min(last, len(audio))) if last > first else (0, len(audio))
+
 def render_locked(key, text, voice):
     metadata_file, audio_file = CACHE / (key + '.json'), CACHE / (key + '.wav')
     cached = _read_cache(key, text, voice)
@@ -162,23 +165,35 @@ def render_locked(key, text, voice):
     batches = speech_batches(tokens)
     words, chunks, offset = [], [], 0.0
     with torch.inference_mode():
-        for result in (result for batch in batches for result in pipeline.generate_from_tokens(batch, voice=voice, speed=1)):
+        segments = iter(result for batch in batches for result in pipeline.generate_from_tokens(batch, voice=voice, speed=1))
+        result = next(segments, None)
+        while result is not None:
             if len(result.phonemes) > 510:
                 raise ValueError('Passage exceeds the local model chunk limit.')
             audio = result.audio.detach().cpu().numpy()
-            duration = len(audio) / 24000
+            following = next(segments, None)
+            first, last = speech_range(audio) if chunks or following is not None else (0, len(audio))
+            if not chunks:
+                first = 0
+            if following is None:
+                last = len(audio)
+            start_time, end_time = first / 24000, last / 24000
             for token in result.tokens or []:
                 if token.start_ts is None or token.end_ts is None or not any(c.isalnum() for c in token.text):
                     continue
                 location = locations.get(id(token))
                 if location is None:
                     continue
-                start = offset + max(0, min(duration, float(token.start_ts)))
-                end = offset + max(0, min(duration, float(token.end_ts)))
+                start = offset + max(0, min(end_time, float(token.start_ts)) - start_time)
+                end = offset + max(0, min(end_time, float(token.end_ts)) - start_time)
                 if end > start:
                     words.append({'start':round(start, 5), 'end':round(end, 5), 'textOffset':location[0], 'length':location[1]})
-            chunks.append(audio)
-            offset += duration
+            chunks.append(audio[first:last])
+            offset += (last - first) / 24000
+            if following is not None and re.search(r"""[.!?…]["'”’)\]]*$""", result.graphemes):
+                chunks.append(np.zeros(2880, dtype=audio.dtype))
+                offset += 0.12
+            result = following
     if not chunks:
         raise ValueError('No readable words were found in this passage.')
     audio = np.concatenate(chunks)
@@ -202,12 +217,10 @@ def render_locked(key, text, voice):
     return result
 
 def warm_up():
-    # Exercise the actual inference path on every process start, even if an
-    # earlier process cached this phrase. Nothing is played or written to disk.
     tokens, _ = prepare_tokens('Ready.')
     with torch.inference_mode():
         for result in pipeline.generate_from_tokens(tokens, voice='af_heart', speed=1):
-            result.audio.detach().cpu().numpy()  # Wait for CUDA before declaring readiness.
+            result.audio.detach().cpu().numpy()
 
 warm_up()
 emit({'event':'ready'})

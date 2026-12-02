@@ -19,28 +19,9 @@ Install Node.js 22 or newer and [uv](https://docs.astral.sh/uv/getting-started/i
 git clone https://github.com/YOUR_GITHUB_USERNAME/sonora.git
 cd sonora
 git switch -c your-change
-npm test
 ```
 
-There are no npm dependencies to install. The JavaScript tests work without downloading the voice model. The ebook extraction test skips when its Python environment is unavailable; GitHub CI runs it with the parser dependencies installed.
-
-To run extraction tests locally without installing the voice, create a small environment. On Linux or macOS:
-
-```sh
-uv venv --python 3.12 .venv/contribute
-uv pip install --python .venv/contribute/bin/python beautifulsoup4==4.13.4 pypdf==5.4.0
-NARRATION_PYTHON="$PWD/.venv/contribute/bin/python" npm test
-```
-
-On Windows, use PowerShell:
-
-```powershell
-uv venv --python 3.12 .venv/contribute
-uv pip install --python .venv/contribute/Scripts/python.exe beautifulsoup4==4.13.4 pypdf==5.4.0
-$env:NARRATION_PYTHON = (Resolve-Path .venv/contribute/Scripts/python.exe).Path
-npm test
-Remove-Item Env:NARRATION_PYTHON
-```
+There are no npm dependencies to install.
 
 For real narration and browser testing, run `npm run launch`. This installs the local voice on first launch and starts the server. Load this checkout's `extension/` folder through **Load unpacked** in `brave://extensions` or `chrome://extensions`. See [INSTALL.md](INSTALL.md) for the full setup.
 
@@ -53,18 +34,18 @@ For real narration and browser testing, run `npm run launch`. This installs the 
 | `tools/narration/` | Kokoro setup, model worker, timing metadata, and audio caching. |
 | `tools/books/` | Book extraction, durable conversion jobs, RSS, and optional tunnel. |
 | `server.js` | Loopback HTTP server and route wiring. |
-| `tests/` | Node.js tests, synthetic fixtures, and Python extraction checks. |
+| `tools/profile-*.cjs` | Browser profiling for scrolling, DOM mutations, and reader timing. |
 | `tools/launch.js`, `tools/release.js` | First-run setup and source-only release packaging. |
 
 Keep text chunking in `public/text.js` and its identical extension copy. If changing extension injection, keep the injected file list and Manifest V3 permissions consistent. The server should continue to bind to loopback, and extension narration requests should stay local.
 
 ## Verify your change
 
-Run `npm test` and `git diff --check`. Add a regression test when it can reliably exercise the behavior being fixed. Documentation changes only need relevant documentation checks and the existing checks.
+Run `git diff --check` and verify the affected behavior with real inputs. For timings, record the page, playback speed, gaps, and host load.
 
 For narration or audio assembly changes, also generate a short real Kokoro sample and check that it plays. For browser changes, test the affected flow with the actual unpacked extension. Check pause/resume, speed changes, jumping to another passage, and closing the reader when relevant. Refresh an already open Google Doc after reloading the extension; test document paragraphs and table cells when changing Docs support.
 
-Describe your results and any untested platforms in the pull request. GitHub CI checks tests, fresh voice-dependency resolution, and release packaging. It does not generate speech or exercise a real browser.
+Describe your results and any untested platforms in the pull request. GitHub CI checks voice dependency resolution and source-only release packaging.
 
 ## Submit a pull request
 

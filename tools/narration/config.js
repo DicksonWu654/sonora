@@ -11,6 +11,6 @@ module.exports = {
   modelDir: path.join(home, 'narration-model'),
   cacheDir: path.join(home, 'narration-audio'),
   revision: 'f3ff3571791e39611d31c381e3a41a3af07b4987',
-  engineVersion: 'kokoro-0.9.4-books-2',
+  engineVersion: 'kokoro-0.9.4-books-3',
   voices: [{id:'af_heart',name:'Heart · warm American voice'}, {id:'af_bella',name:'Bella · clear American voice'}]
 };

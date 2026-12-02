@@ -44,8 +44,6 @@
       const parentStyle = node.ownerDocument.defaultView.getComputedStyle(ancestor);
       if (parentStyle.opacity === '0' || parentStyle.display === 'none') return false;
     }
-    // Geometry queries materialize skipped content-visibility subtrees. ChatGPT
-    // turns retain their readable DOM even while the browser skips rendering.
     if (contained) return style.display !== 'none';
     return [...node.getClientRects()].some(rect => rect.width > 1 && rect.height > 1);
   }
@@ -105,8 +103,6 @@
         }
         if (done || size >= limit) {
           let value = parts.join('');
-          // The next UTF-16 unit may complete a surrogate or extend the final
-          // grapheme. Keep a stable prefix until full extraction replaces it.
           if (!done && value && size >= limit) value = value.slice(0, graphemes.segment(value).containing(value.length - 1).index);
           text = cleanText(endPoint ? value : value || node.getAttribute('aria-label') || '');
         }
@@ -126,8 +122,6 @@
   const containerSelector = semanticSelector + ',' + customSelector + ',.commtext';
   const blockSelector = containerSelector + ',img[alt],' + mathSelector;
 
-  // One traversal, with syntax spans and semantic block contents pruned. The
-  // caller may stop between candidates instead of synchronously scanning a page.
   function* blockCandidates(root, noiseSelector, onShadow = null) {
     if (!root) return;
     const directText = [...root.childNodes].some(child => child.nodeType === 3 && /\S/u.test(child.data));
@@ -152,8 +146,6 @@
       else if (node.matches(blockSelector)) {
         if (isCodeChrome(node, root, codeContainers)) descend = false;
         else if (node.matches('td,th') && node.querySelector('table,.commtext')) descend = true;
-        // A selected list item already narrates its inline semantics and
-        // captions. Still traverse wrappers to reach separate nested items.
         else if (!node.matches('li') && selectedLists.has(node.closest('li'))) descend = false;
         else {
           const nested = node.matches('li,dt,dd,blockquote,' + customSelector)
@@ -166,7 +158,6 @@
         if (direct && !node.querySelector(containerSelector) && !isCodeChrome(node, root, codeContainers)) { candidate = true; descend = false; }
         else if (!node.firstElementChild && node.getAttribute('aria-label')?.length > 0) candidate = true;
       }
-      // A caller may yield between batches while React replaces this turn.
       const successors = [];
       const child = descend && firstChild(node);
       if (child) successors.push(child);
@@ -211,8 +202,6 @@
       if (pre.contains(node) || node.contains(pre)) return false;
       const prose = [...container.querySelectorAll('p,h1,h2,h3,h4,h5,h6,blockquote,li,td,th,dt,dd')]
         .some(other => !pre.contains(other) && !node.contains(other) && !other.contains(node));
-      // Language labels and copy controls share a small container with one
-      // code box. Do not classify the surrounding message/article as chrome.
       return !prose && container.querySelectorAll('pre').length === 1
         && Boolean(container.querySelector('button,[role="button"],[role="toolbar"]'));
     }
@@ -247,8 +236,6 @@
         byText.get(id).push(entry);
       }
       const used = new Set();
-      // Reserve surviving DOM nodes first. Inserting an identical paragraph
-      // before an existing one must not steal that paragraph's queue key.
       const matched = incoming.map(entry => {
         const old = byNode.get(entry.node);
         if (!old || (old.scope || '') !== (entry.scope || '')) return null;
@@ -259,8 +246,6 @@
         const old = matched[index] || byText.get(identity(entry))?.find(candidate => !used.has(candidate.key));
         if (old) used.add(old.key);
         const result = { ...entry, index, key: old?.key || `page-${++sequence}` };
-        // Virtualized message text can return in a later frame. Retain its
-        // identity without keeping detached DOM nodes alive.
         if (result.scope) {
           forget(result.key);
           const remembered = { key: result.key, text: result.text, scope: result.scope };
@@ -286,8 +271,6 @@
     return `${parsed.origin}${parsed.pathname}${chat ? '' : parsed.search}${/^#!?\//.test(parsed.hash) ? parsed.hash : ''}`;
   }
 
-  // Filter before invalidating extraction/range caches. ChatGPT changes its UI
-  // on every hover; those records do not alter the narration source.
   const chromeSelector = 'script,style,noscript,template,button,input,textarea,select,nav,aside,header,footer,form,[role="button"],[role="toolbar"],[role="tooltip"],[role="navigation"],[role="menu"],.sr-only,.visually-hidden,' + editableSelector;
   function contentMutations(records, overlayRoot, readableRoot) {
     const announcement = node => node.matches?.('[aria-live],[role="status"],time')
@@ -302,7 +285,6 @@
         if (child === overlayRoot) continue;
         if (child.nodeType === 3) { if (child === node ? child.data.length : /\S/u.test(child.data)) return true; continue; }
         if (child.nodeType !== 1 || child.matches(chromeSelector + ',[hidden],[inert],[aria-hidden="true"]') || announcement(child)) continue;
-        // Prune UI wrappers without serializing large message/code subtrees.
         if (child.matches(blockSelector + ',[data-message-id],[data-testid^="conversation-turn-"]') || child.getAttribute('aria-label')) return true;
         if (++visited > 64) return true;
         for (let at = child.lastChild; at; at = at.previousSibling) pending.push(at);
@@ -317,7 +299,6 @@
       if (target.closest?.(chromeSelector)) return false;
       const live = target.closest?.('[aria-live],[role="status"],time');
       if (live && announcement(live)) return false;
-      // Code headers and copy controls are siblings of the actual code text.
       const pre = target.closest?.('pre'), code = pre?.querySelector('code');
       if (code && target !== pre && !code.contains(target) && !target.contains(code)) return false;
       if (record.type === 'attributes') return true; // Including newly hidden prose.
@@ -355,16 +336,16 @@
     return { scopes, full };
   }
 
-  function nextPart(text, offset, code, chunksFor, openingChunksFor = null) {
+  function nextPart(text, offset, code, chunksFor, opening = false, limit = root.BookText.PROSE_LIMIT) {
     let cursor = offset;
     while (cursor < text.length) {
       while (cursor < text.length && /\s/u.test(text[cursor])) cursor++;
       if (cursor >= text.length) return null;
-      const window = text.slice(cursor, cursor + (code ? 2400 : 1201));
-      const part = code ? codePassages(window, chunksFor)[0] : { text: chunksFor(window, 1200)[0], offset: 0 };
-      if (!part?.text) { cursor += window.length; continue; }
-      const value = openingChunksFor ? openingChunksFor(part.text)[0] : part.text;
-      return { text: value, offset: cursor + (part.offset || 0) };
+      if (!code) return { text: root.BookText.prosePart(text.slice(cursor), opening, limit), offset: cursor };
+      const window = text.slice(cursor, cursor + 2400);
+      const part = codePassages(window, chunksFor, Math.min(1200, limit))[0];
+      if (part?.text) return { text: part.text, offset: cursor + part.offset };
+      cursor += window.length;
     }
     return null;
   }
@@ -381,8 +362,6 @@
         const offset = start + value.indexOf(chunk, at);
         at = offset - start + chunk.length;
         const end = offset + chunk.length;
-        // Braces, separators and fences alone have no speech. Keep them with
-        // a neighboring readable line instead of asking the voice for silence.
         if (!/[\p{L}\p{N}]/u.test(chunk)) {
           const previous = parts.at(-1);
           if (previous && end - previous.offset <= limit) previous.text = text.slice(previous.offset, end);

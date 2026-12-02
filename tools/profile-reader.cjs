@@ -1,12 +1,10 @@
-// Controlled reader boundary benchmark; uses native HTML audio through Chromium.
-// node tools/profile-reader.cjs [baseline revision] [output JSON] [repetitions]
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { browser, waitFor } = require('../tests/helpers/browser');
+const { chromium, chromiumPath } = require('./profile-browser.cjs');
 
 const root = path.resolve(__dirname, '..');
 const revision = process.argv[2] || '52e781d';
@@ -61,32 +59,40 @@ function quantile(values, fraction) {
     res.end(fs.readFileSync(path.join(root, 'public', files[pathname])));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  let browser;
   try {
+    browser = await chromium.launch({
+      executablePath: chromiumPath(),
+      env: { ...process.env, PULSE_SERVER: 'unix:/nonexistent' },
+      args: ['--mute-audio']
+    });
     for (let rep = 0; rep < repetitions; rep++) for (condition of rep % 2 ? ['after', 'before'] : ['before', 'after']) {
       requests = [];
-      const cleanup = [], beforeLoad = load();
+      const beforeLoad = load();
+      const page = await browser.newPage();
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
       try {
-        const page = await browser({after(fn) { cleanup.push(fn); }, skip(reason) { throw new Error(reason); }}, '<!doctype html><title>Reader benchmark</title>');
-        await page.send('Fetch.disable');
-        await page.send('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
-        await waitFor(page, `document.querySelector('#engine-chip')?.textContent.includes('local voice ready')`);
-        await page.evaluate(`(() => {
-          const file = new File([${JSON.stringify(fixture)}], 'boundary-fixture.txt', {type: 'text/plain'});
-          const transfer = new DataTransfer(); transfer.items.add(file);
-          const input = document.querySelector('#book-input'); input.files = transfer.files; input.dispatchEvent(new Event('change'));
-        })()`);
-        await waitFor(page, `document.querySelector('#reader-view')?.hidden === false`);
-        await page.evaluate(`window.audioEvents = []; for (const type of ['ended', 'playing']) document.querySelector('#audio').addEventListener(type, () => audioEvents.push({type, at: performance.now()}));`);
-        await page.send('Runtime.evaluate', {expression: `document.querySelector('#listen-btn').click()`, userGesture: true});
-        await waitFor(page, `document.querySelector('#voice-state').textContent === 'Chapter complete'`, 30000);
-        const events = await page.evaluate('audioEvents');
+        await page.goto(`http://127.0.0.1:${server.address().port}/`);
+        await page.waitForFunction(() => document.querySelector('#engine-chip')?.textContent.includes('local voice ready'));
+        await page.locator('#book-input').setInputFiles({
+          name: 'boundary-fixture.txt', mimeType: 'text/plain', buffer: Buffer.from(fixture)
+        });
+        await page.waitForFunction(() => !document.querySelector('#reader-view')?.hidden);
+        await page.evaluate(() => {
+          window.audioEvents = [];
+          for (const type of ['ended', 'playing']) document.querySelector('#audio').addEventListener(type, () => audioEvents.push({type, at: performance.now()}));
+        });
+        await page.locator('#listen-btn').click();
+        await page.waitForFunction(() => document.querySelector('#voice-state').textContent === 'Chapter complete');
+        const events = await page.evaluate(() => window.audioEvents);
         const gaps = events.filter(event => event.type === 'ended').slice(0, -1).map(event => events.find(next => next.type === 'playing' && next.at > event.at).at - event.at);
         if (gaps.length !== 5 || requests.length !== 6) throw new Error(`Expected six chunks/five gaps, got ${requests.length}/${gaps.length}`);
-        if (page.errors.length) throw new Error(page.errors.join('\n'));
+        if (errors.length) throw new Error(errors.join('\n'));
         result.runs.push({condition, rep, beforeLoad, afterLoad: load(), events, gaps, median: quantile(gaps, .5), requests});
         console.log(JSON.stringify({condition, rep, gaps, median: quantile(gaps, .5)}));
         fs.writeFileSync(destination, JSON.stringify(result, null, 2) + '\n');
-      } finally { for (const fn of cleanup.reverse()) await fn(); }
+      } finally { await page.close(); }
     }
     for (const name of ['before', 'after']) {
       const medians = result.runs.filter(run => run.condition === name).map(run => run.median);
@@ -94,5 +100,9 @@ function quantile(values, fraction) {
     }
     fs.writeFileSync(destination, JSON.stringify(result, null, 2) + '\n');
     console.log(JSON.stringify(result.summary));
-  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } finally {
+    await browser?.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
 })().catch(error => { console.error(error); process.exitCode = 1; });

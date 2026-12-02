@@ -50,7 +50,7 @@ There are no npm dependencies to install. Node.js and uv must already be availab
 
 4. Keep the server and tunnel running while your podcast app downloads the audio. Stop the tunnel with Ctrl+C when finished. Books stay on disk, but the public feed goes offline; a restarted Quick Tunnel has a new hostname, so update your podcast subscription with its new URL.
 
-GitHub stores application source and runs automated checks on pushes and pull requests. Books, generated audio, model files, and private feed credentials remain on your machine. Back up `.runtime/` separately to preserve your library and credentials. GitHub Actions checks extraction, checkpoint recovery, text splitting, RSS, and audio ranges; actual voice generation runs locally.
+GitHub stores application source and runs automated checks on pushes and pull requests. Books, generated audio, model files, and private feed credentials remain on your machine. Back up `.runtime/` separately to preserve your library and credentials. GitHub Actions checks voice dependency resolution and source-only release packaging. Browser playback and conversion are verified locally with Kokoro.
 
 ## Start
 
@@ -65,11 +65,11 @@ Open <http://127.0.0.1:8787>. Import a book, choose Heart or Bella, and select *
 
 The repository includes a small Manifest V3 extension in `extension/`. Click its toolbar button on any readable page and it opens an in-page Sonora panel: article text blocks, table cells, and headings on the page become clickable, with Heart or Bella voice selection, a 1×–3× speed slider, passage progress, and background rendering of the next passage. Wikipedia navigation, infoboxes, references, and other page chrome are left out of the reading queue. Text and audio stay on this machine.
 
-1. Start Sonora with `npm run launch` and wait for the local voice chip to say **local voice ready**. The extension's first status request starts the heavy voice server; after 60 minutes without requests, the supervisor stops it. Set `SONORA_IDLE_MS` to change the timeout. Active book conversions keep running until they finish.
+1. Start Sonora with `npm run launch` and wait for the local voice chip to say **local voice ready**. The extension’s first status request starts the voice server. The supervisor stops a backend it launched after 60 idle minutes. Set `SONORA_IDLE_MS` to change the timeout. Active book conversions keep running until they finish. If a Sonora backend is already listening on the configured backend port, the supervisor reuses it and leaves its lifetime under the original launcher.
 2. Open `brave://extensions` or `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select the repository's `extension/` directory.
 3. After pulling an update, click **Reload** on the Sonora card in the extensions page so Brave/Chrome runs the new unpacked files, then refresh any page that already had Sonora open. Open a page, click the Sonora toolbar button, and click any highlighted text block, table cell, or heading on the page. Playback starts at that block and continues through the remaining article; click another block at any time to jump there. The right-click action remains as a fallback; it now opens the same panel instead of a new tab. The extension uses the local server address saved by the reader, defaulting to `http://127.0.0.1:8787`.
 
-Brave supports Chrome Manifest V3 extensions, so the same unpacked extension works in both browsers. Text is split into passages under the local model's request limit; the next passage is rendered while the current one plays. The extension does not call a cloud speech API.
+Brave supports Chrome Manifest V3 extensions, so the same unpacked extension works in both browsers. Sonora starts with a complete sentence when possible and splits long prose at sentence or clause boundaries. It renders and prepares upcoming audio ahead of playback, then schedules each ready passage against the browser’s audio clock. It trims extra silence where generated audio joins. The extension does not call a cloud speech API.
 
 If a page embeds its article in a large visible frame and has no readable text of its own, Sonora opens inside the readable frame. When both the page and an embedded document are available, Sonora starts with the page and offers **Read embedded document**; **Read top page** switches back. Switching disposes the previous reader in that tab, including its audio and pending renders.
 
@@ -128,7 +128,7 @@ Book storage has a separate `SONORA_BOOKS_MB` quota (default `2048` MiB), includ
 
 ## Checks
 
-`npm test` checks full-book chunk coverage, long paragraphs, Unicode, restart recovery, adaptive splitting, complete-only RSS, and podcast byte ranges. Validate narration changes with a short actual Kokoro conversion as well. The public-domain Moby-Dick fixture is `public/moby-dick.txt`.
+Verify browser changes in Chromium or Brave with the unpacked extension, real pages, and the local Kokoro voice. For playback timing, include a static article and a streaming conversation at 1×, 2×, and 3×. Record audio-clock gaps and host load. Use a separate backend port and set `PULSE_SERVER=unix:/nonexistent` with Chromium’s `--mute-audio` flag. For narration or assembly changes, use a short Kokoro preview of the public-domain Moby-Dick sample at `public/moby-dick.txt`.
 
 ## License
 

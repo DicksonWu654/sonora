@@ -15,7 +15,7 @@ let playbackOwner = null;
 let positionWrites = Promise.resolve();
 function validPosition(record) {
   return record && typeof record.document === 'string' && record.document.length <= 4096
-    && typeof record.prefix === 'string' && record.prefix.length <= 160 && typeof record.text === 'string' && record.text.length > 0 && record.text.length <= 1200
+    && typeof record.prefix === 'string' && record.prefix.length <= 160 && typeof record.text === 'string' && record.text.length > 0 && record.text.length <= 4000
     && Number.isInteger(record.offset) && record.offset >= 0 && Number.isInteger(record.blockIndex) && record.blockIndex >= 0;
 }
 const ownerLoaded = chrome.storage.session?.get('sonoraPlaybackOwner').then(saved => { if (!playbackOwner) playbackOwner = saved.sonoraPlaybackOwner || null; }).catch(() => {}) || Promise.resolve();
@@ -40,9 +40,6 @@ chrome.tabs?.onRemoved?.addListener(tabId => {
   cancelDocument(`${tabId}:`);
   readersLoaded.then(() => { tabReaders.delete(tabId); saveReaders(); });
 });
-// Only a committed top-level document replaces the reader. tabs.onUpdated also reports
-// "loading" for history.pushState/replaceState, which single-page apps such as ChatGPT
-// call during ordinary reading and which must not abort an in-flight render.
 chrome.webNavigation?.onCommitted?.addListener(details => { if (details.frameId === 0) cancelDocument(`${details.tabId}:`); });
 const FETCH_TIMEOUT_MS = 30000;
 const RENDER_TIMEOUT_MS = 120000;
@@ -82,7 +79,6 @@ function createMenu() {
 
 chrome.runtime.onInstalled.addListener(createMenu);
 chrome.runtime.onStartup.addListener(createMenu);
-// Also repair the menu when a developer reloads an unpacked extension.
 createMenu();
 
 async function injectReader(tabId, frameId = 0, notice = '', choice = null, toggle = true) {
@@ -109,7 +105,6 @@ async function injectReader(tabId, frameId = 0, notice = '', choice = null, togg
         readerInjected = true;
       }
       if (!cssInjected) {
-        // Paint the controls before page CSS can invalidate a huge document.
         await chrome.scripting.executeScript({ target, func: () => new Promise(resolve => {
           const timer = setTimeout(resolve, 100);
           requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
@@ -146,12 +141,11 @@ async function disposeReader(reader) {
     const response = await chrome.tabs.sendMessage(reader.tab.id, {type: 'sonora-dispose-reader'}, target);
     if (!response?.ok) throw new Error('Older reader');
   } catch {
-    // Also retire a reader injected by an earlier extension version.
     try {
       await chrome.scripting.executeScript({target: {tabId: reader.tab.id,
         ...(reader.documentId ? {documentIds: [reader.documentId]} : {frameIds: [reader.frameId || 0]})},
         func: () => { window.__sonoraOverlay?.dispose?.(); }});
-    } catch { /* A departed or restricted document has no reachable reader. */ }
+    } catch {}
   }
   cancelDocument(documentKey(reader));
 }
@@ -162,7 +156,6 @@ async function activateReader(tab, frame, notice = '', choice = null, toggle = t
   for (const reader of [tabReaders.get(tab.id), ...[...readerPorts.values()].map(item => item.sender), playbackOwner]) {
     if (reader?.tab?.id === tab.id && !sameReader(reader, next)) previous.set(documentKey(reader), reader);
   }
-  // Disposal, including audio and pending synthesis, finishes before injection.
   for (const reader of previous.values()) await disposeReader(reader);
   tabReaders.set(tab.id, next); saveReaders();
   await injectReader(tab.id, next.frameId, notice, choice, toggle);
@@ -178,8 +171,6 @@ async function openDocument(tab, selection = 'default') {
     await chrome.scripting.executeScript({target: {tabId: tab.id, frameIds: [0]}, func: url => { window.__sonoraPdfUrl = url; }, args: [top.url || tab.url]});
     return activateReader(tab, topResult, '', null, toggle);
   }
-  // A short or exhausted sample is not evidence of an empty document. Show
-  // controls immediately; inspect children only after an explicit switch.
   if (selection !== 'embedded' && (selection === 'top' || frames.hasText(top) || top?.sample === 'inconclusive' || !large.length)) {
     return activateReader(tab, topResult || {frameId: 0}, '', choice, toggle);
   }
@@ -194,8 +185,6 @@ async function openDocument(tab, selection = 'default') {
   if (readable) return activateReader(tab, readable, '', {back: true}, toggle);
   for (const candidate of candidates) {
     if (candidate.data) continue;
-    // Only loaded document URLs from a probe or browser navigation metadata
-    // can authorize a host request. iframe.src is deliberately never used.
     const origin = frames.originPattern(candidate.url);
     if (!origin || await chrome.permissions.contains({origins: [origin]})) continue;
     const url = new URL(chrome.runtime.getURL('frame-permission.html'));
@@ -239,7 +228,7 @@ async function prewarmVoice() {
     controller.signal.throwIfAborted();
     const response = await fetch(`${base}/api/narration/status`, { signal: controller.signal });
     await response.json();
-  } catch { /* The overlay reports connection errors and retries without delaying injection. */ }
+  } catch {}
   finally { clearTimeout(timer); }
 }
 
@@ -307,7 +296,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (previous?.tab?.id !== undefined && documentKey(previous) !== documentKey(owner)) {
         const target = previous.documentId ? { documentId: previous.documentId } : { frameId: previous.frameId || 0 };
         if (previous.tab.id === owner.tab?.id) await disposeReader(previous);
-        else try { await chrome.tabs.sendMessage(previous.tab.id, { type: 'sonora-pause-playback' }, target); } catch { /* A closed document has no playback left to pause. */ }
+        else try { await chrome.tabs.sendMessage(previous.tab.id, { type: 'sonora-pause-playback' }, target); } catch {}
       }
       sendResponse({ ok: true, data: { owned: playbackOwner === owner } });
     }).catch(error => sendResponse({ ok: false, error: error.message }));
@@ -342,7 +331,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ ok: false, status: 400, error: 'Sonora needs a readable passage under 4,000 characters.' });
     return false;
   }
-  // Register before reading storage so a following cancellation cannot overtake it.
   const controller = new AbortController();
   if (message.type === 'sonora-render') renderControllers.set(requestKey, controller);
   const timer = setTimeout(() => controller.abort(new Error('Sonora request timed out. Try again.')), message.type === 'sonora-render' ? RENDER_TIMEOUT_MS : FETCH_TIMEOUT_MS);
@@ -352,15 +340,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const options = message.type === 'sonora-render' ? {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text: message.text, voice: message.voice }),
+      body: JSON.stringify({ text: message.text, voice: message.voice, priority: message.priority }),
       signal: controller.signal
     } : { signal: controller.signal };
     const response = await fetch(`${base}/api/narration/${message.type === 'sonora-render' ? 'render' : 'status'}`, options);
     let data; try { data = await response.json(); } catch (error) { controller.signal.throwIfAborted(); data = {}; }
     if (!response.ok) throw Object.assign(new Error(data.error || `Sonora returned ${response.status}.`), { status: response.status });
     if (message.type === 'sonora-render') {
-      // Metadata means inference is finished; let the next inference overlap
-      // this passage's WAV transfer, base64 conversion and browser decoding.
       if (sender.tab?.id !== undefined) {
         const target = sender.documentId ? { documentId: sender.documentId } : { frameId: sender.frameId || 0 };
         chrome.tabs?.sendMessage(sender.tab.id, { type: 'sonora-render-ready', requestId: message.requestId }, target)?.catch?.(() => {});

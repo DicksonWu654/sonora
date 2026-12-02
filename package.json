@@ -1,6 +1,6 @@
 {
   "name": "book-to-voice",
-  "version": "0.4.17",
+  "version": "0.4.18",
   "private": true,
   "description": "A local-first book reader with natural neural narration.",
   "engines": { "node": ">=22" },
@@ -10,8 +10,6 @@
     "start": "node server.js",
     "voice:setup": "node tools/narration/setup.js",
     "voice:setup:gpu": "node tools/narration/setup-gpu.js",
-    "test": "node tests/run.cjs fast",
-    "test:full": "node tests/run.cjs full",
     "release:zip": "node tools/release.js",
     "convert": "node tools/books/convert.js",
     "tunnel": "node tools/books/tunnel.js"

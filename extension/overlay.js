@@ -1,16 +1,15 @@
 (() => {
-  const OVERLAY_VERSION = '0.4.17';
+  const OVERLAY_VERSION = '0.4.18';
   if (window.__sonoraOverlay) {
     if (window.__sonoraOverlay.version === OVERLAY_VERSION) {
       window.__sonoraOverlay.toggle();
       return;
     }
-    try { window.__sonoraOverlay.dispose?.(); } catch { /* Replace stale overlays even if their old context was invalidated. */ }
+    try { window.__sonoraOverlay.dispose?.(); } catch {}
     document.querySelector('#sonora-overlay-root')?.remove();
     delete window.__sonoraOverlay;
   }
 
-  // Start the local voice before any synchronous page discovery.
   const pdfSource = window.__sonoraPdfUrl;
   delete window.__sonoraPdfUrl;
   let frameChoice = window.__sonoraFrameChoice || null;
@@ -21,7 +20,7 @@
   initialStatus.catch(() => {});
   let documentPort = null;
   let ownsPlayback = false;
-  try { documentPort = chrome.runtime.connect?.({ name: 'sonora-reader' }); } catch { /* Older injected contexts may be invalidated by a reload. */ }
+  try { documentPort = chrome.runtime.connect?.({ name: 'sonora-reader' }); } catch {}
   let pageType = pageTypeFor(location.href);
   const CHATGPT_CONTAINMENT = 'coarse';
   const { cleanText, chunksFor } = window.BookText;
@@ -123,8 +122,6 @@
     let target = turns?.[0]?.parentElement;
     while (target && !target.contains(turns[turns.length - 1])) target = target.parentElement;
     if (!target || !containsNode(source.root, target)) { setTurnContainment(false); return; }
-    // Prove the existing boundary safe without blocking opening or scrolling.
-    // Include turn contents: a fixed menu inside a turn also needs its viewport.
     const scan = containmentScan = { target, node: target, walker: document.createTreeWalker(target, NodeFilter.SHOW_ELEMENT), dirty: new Set(), timer: null };
     function batch() {
       scan.timer = null;
@@ -154,8 +151,6 @@
       return;
     }
     if (containmentFrame !== null) cancelAnimationFrame(containmentFrame);
-    // A single viewport anchor preserves position when estimated off-screen
-    // heights replace actual heights (and when the stylesheet is removed).
     let anchor = null;
     for (const fraction of [.5, .25, .75]) {
       anchor = document.elementFromPoint(innerWidth / 2, innerHeight * fraction)?.closest('[data-testid^="conversation-turn-"]');
@@ -177,7 +172,6 @@
       visibilityStyle.disabled = !enabled;
       if (!visibilityStyle.isConnected) {
         if (CHATGPT_CONTAINMENT !== 'coarse') {
-          // Intrinsic sizes describe the content box, excluding padding/borders.
           const firstTurn = source.root?.querySelector('[data-testid^="conversation-turn-"]');
           const container = firstTurn?.parentElement;
           const average = container ? container.scrollHeight / Math.max(1, container.childElementCount) : 600;
@@ -280,7 +274,7 @@
     const policyName = `sonora-extension-${Math.random().toString(36).slice(2)}`;
     const policy = globalThis.trustedTypes?.createPolicy?.(policyName, { createHTML: value => value });
     if (policy) trustedPanelMarkup = policy.createHTML(panelMarkup);
-  } catch { /* Pages without Trusted Types accept the original string. */ }
+  } catch {}
   shadow.innerHTML = trustedPanelMarkup;
 
   const attachRoot = () => {
@@ -322,8 +316,6 @@
     webAudioTimer: null,
     webAudioRate: 1,
     webAudioRun: 0,
-    tempoBuffer: null,
-    tempoRate: null,
     voiceTimer: null,
     closed: false,
     status: 'Checking the local voice…'
@@ -431,7 +423,7 @@
     try {
       const result = chrome.storage?.local?.set({ [key]: value });
       result?.catch?.(() => {});
-    } catch { /* Storage can be unavailable in restricted test pages. */ }
+    } catch {}
   }
   function applySpeed(value, persist = false) {
     const rate = speed.normalizeSpeed(value);
@@ -458,11 +450,11 @@
           if (resumeRecord) for (const entry of entriesByKey.values()) offerResume(entry);
         }
       }).catch(() => {});
-    } catch { /* Storage can be unavailable in restricted test pages. */ }
+    } catch {}
   }
   function validPosition(record) {
     return record && typeof record.document === 'string' && record.document.length <= 4096
-      && typeof record.prefix === 'string' && record.prefix.length <= 160 && typeof record.text === 'string' && record.text.length > 0 && record.text.length <= 1200
+      && typeof record.prefix === 'string' && record.prefix.length <= 160 && typeof record.text === 'string' && record.text.length > 0 && record.text.length <= window.BookText.PROSE_LIMIT
       && Number.isInteger(record.offset) && record.offset >= 0 && Number.isInteger(record.blockIndex) && record.blockIndex >= 0;
   }
   function savePosition() {
@@ -518,8 +510,6 @@
       if (part && codeRange.pending && name === 'sonora-hover-code') scheduleCodeHover(true);
       return;
     }
-    // A highlight style inherited through a 20,000-line syntax tree forces
-    // Chromium to restyle every span. Small range rectangles avoid that cost.
     const boxes = [];
     const clip = window.SonoraWords.clipFor(entry, document);
     for (const bounds of range.getClientRects()) {
@@ -607,6 +597,7 @@
     });
   }
   function paintCurrentWord() {
+    syncAudioTracks();
     if (codeScrolling || skippedTurns.has(activeHighlightTurn)) return;
     const position = state.webAudioBuffer ? webAudioPosition() : els.audio.currentTime;
     wordTracker.update(activeHighlightEntry, position, isGoogleDocsPage() ? googleDocsSurface(source.root) : null);
@@ -676,7 +667,7 @@
       const active = !state.closed && (!documentPort || ownsPlayback) && state.index >= 0 && !state.completed;
       if (active && !mediaBound) {
         const handlers = { play: () => { if (!state.playing) els.play.click(); }, pause: () => { state.pendingStart = null; pausePlayback(); setStatus('Paused', 'ready'); },
-          stop, nexttrack: () => advanceQueue(), previoustrack: () => play(Math.max(0, state.index - 1)) };
+          stop, nexttrack: () => { syncAudioTracks(); pauseWebAudio(); advanceQueue(); }, previoustrack: () => play(Math.max(0, state.index - 1)) };
         for (const [name, handler] of Object.entries(handlers)) try { media.setActionHandler(name, handler); } catch {}
         mediaBound = true;
       } else if (!active && mediaBound) {
@@ -686,7 +677,7 @@
       media.playbackState = active ? (state.playing ? 'playing' : 'paused') : 'none';
       if (active && typeof MediaMetadata !== 'undefined' && media.metadata?.title !== source.title) media.metadata = new MediaMetadata({ title: source.title || 'Sonora reading', artist: 'Sonora' });
       if (!active) media.metadata = null;
-    } catch { /* Media controls are optional in embedded/restricted documents. */ }
+    } catch {}
   }
   function releaseAudioObjectUrl() {
     if (!state.audioObjectUrl) return;
@@ -697,9 +688,10 @@
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return null;
     try {
-      if (!state.audioContext) state.audioContext = new AudioContextClass();
-      // Chromium permits playback after the page's sticky user activation.
-      // The first text click supplies it before synthesis completes.
+      if (!state.audioContext) {
+        try { state.audioContext = new AudioContextClass({ sampleRate: 24000 }); }
+        catch { state.audioContext = new AudioContextClass(); }
+      }
       state.audioContext.resume().catch(() => {});
       return state.audioContext;
     } catch {
@@ -714,7 +706,7 @@
   function webAudioPosition() {
     if (!state.webAudioSource || !state.webAudioBuffer || !state.audioContext) return state.webAudioOffset;
     const rate = state.webAudioRate;
-    return Math.min(state.webAudioBuffer.duration, state.webAudioOffset + (state.audioContext.currentTime - state.webAudioStartedAt) * rate);
+    return Math.min(state.webAudioBuffer.duration, state.webAudioOffset + Math.max(0, state.audioContext.currentTime - state.webAudioStartedAt) * rate);
   }
   function updateProgress(position = state.webAudioOffset) {
     if (codeScrolling) return;
@@ -722,107 +714,205 @@
     const part = duration ? position / duration : 0;
     setPanelProgress(Math.min(1, (state.index + part) / Math.max(1, state.queue.length)));
   }
+  const audioTracks = [];
+  const preparedAudio = new WeakMap();
+  let audioPreparation = null;
   function pauseWebAudio() {
     state.webAudioRun++;
-    if (!state.webAudioSource) return;
     state.webAudioOffset = webAudioPosition();
-    const source = state.webAudioSource;
     state.webAudioSource = null;
-    source.onended = null;
-    try { source.stop(); } catch {}
-    source.disconnect();
     clearWebAudioTimer();
+    for (const { node } of audioTracks.splice(0)) {
+      node.onended = null;
+      try { node.stop(); } catch {}
+      node.disconnect();
+    }
   }
   function resetWebAudio() {
     pauseWebAudio();
     state.webAudioBuffer = null;
     state.webAudioSourceData = null;
     state.webAudioOffset = 0;
-    state.tempoBuffer = null;
-    state.tempoRate = null;
   }
-  let decodedAudio = null;
   function bytesFromDataSource(source) {
     const comma = source.indexOf(',');
     if (comma < 0 || !source.slice(0, comma).includes(';base64')) throw new Error('Sonora returned an invalid audio source.');
-    const binary = atob(source.slice(comma + 1));
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-    return bytes;
+    const encoded = source.slice(comma + 1);
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(encoded);
+    return Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
   }
-  async function playWebAudio(source, revision, offset = 0) {
+  function prepareWebAudio(result, index, rate) {
+    const context = state.audioContext;
+    let audio = preparedAudio.get(result);
+    if (!audio) {
+      const decoded = context.decodeAudioData(bytesFromDataSource(result.src).buffer);
+      audio = { decoded };
+      preparedAudio.set(result, audio);
+    }
+    const item = state.queue[index];
+    const endsPassage = !item.continues;
+    if (audio.rate !== rate || audio.endsPassage !== endsPassage) {
+      audio.rate = rate;
+      audio.endsPassage = endsPassage;
+      audio.prepared = audio.decoded.then(buffer => {
+        const sampleRate = buffer.sampleRate;
+        const { start, end } = window.SonoraTempo.speechRange(buffer.getChannelData(0), sampleRate);
+        const first = Math.max(0, start - Math.ceil(sampleRate * 0.006));
+        const last = Math.min(buffer.length, end + Math.ceil(sampleRate * (endsPassage ? 0.14 : 0.009)));
+        const channels = Array.from({ length: buffer.numberOfChannels }, (_, channel) => buffer.getChannelData(channel).subarray(first, last));
+        const stretched = window.SonoraTempo.stretch(channels, sampleRate, rate);
+        const playable = context.createBuffer(stretched.length, stretched[0].length, sampleRate);
+        stretched.forEach((channel, index) => playable.copyToChannel(channel, index));
+        return { buffer, playable, leading: first / sampleRate, rate };
+      });
+    }
+    return audio.prepared;
+  }
+  function activateAudioTrack(track, transition = false) {
+    state.webAudioSource = track.node;
+    state.webAudioSourceData = track.result;
+    state.webAudioBuffer = track.audio.buffer;
+    state.webAudioStartedAt = track.start;
+    state.webAudioOffset = track.offset;
+    state.webAudioRate = track.audio.rate;
+    if (!transition) return;
+    state.index = track.index;
+    compactQueue(state.index);
+    const item = state.queue[state.index];
+    trimRendered(state.index);
+    showPlayingPassage(item, track.result);
+    prefetchAhead();
+  }
+  function syncAudioTracks() {
+    const time = state.audioContext?.currentTime;
+    let advanced = false;
+    while (audioTracks.length > 1 && time >= audioTracks[1].start) {
+      const { node } = audioTracks.shift();
+      node.onended = null;
+      node.disconnect();
+      advanced = true;
+    }
+    if (advanced) activateAudioTrack(audioTracks[0], true);
+  }
+  function scheduleAudioTrack(index, result, audio, when, revision, position = 0) {
+    const context = state.audioContext;
+    const node = context.createBufferSource();
+    const offset = Math.max(audio.leading, Math.min(position, audio.leading + Math.max(0, audio.playable.duration - 0.001) * audio.rate));
+    const startOffset = (offset - audio.leading) / audio.rate;
+    const start = Math.max(when, context.currentTime + 0.008);
+    const end = start + audio.playable.duration - startOffset;
+    const track = { index, result, audio, node, offset, start, end };
+    node.buffer = audio.playable;
+    node.connect(context.destination);
+    node.onended = () => {
+      node.disconnect();
+      if (audioTracks[0] !== track) return;
+      audioTracks.shift();
+      if (audioTracks.length) {
+        activateAudioTrack(audioTracks[0], true);
+        syncAudioTracks();
+      } else {
+        state.webAudioSource = null;
+        state.webAudioOffset = 0;
+        clearWebAudioTimer();
+        advanceQueue(revision);
+      }
+    };
+    try {
+      node.start(start, startOffset);
+      audioTracks.push(track);
+    } catch (error) {
+      node.onended = null;
+      node.disconnect();
+      throw error;
+    }
+    return track;
+  }
+  function nextReadableIndex(index) {
+    do { index++; } while (index < state.queue.length && !canReadPassage(state.queue[index]));
+    return index;
+  }
+  function scheduleAudioAhead() {
+    const run = state.webAudioRun;
+    const revision = state.revision;
+    if (!audioTracks.length || audioPreparation === run) return;
+    audioPreparation = run;
+    const isCurrent = () => revision === state.revision && run === state.webAudioRun && audioTracks.length > 0;
+    (async () => {
+      while (isCurrent()) {
+        const tail = audioTracks.at(-1);
+        let index = nextReadableIndex(tail.index);
+        const request = state.rendered.get(index);
+        if (!request) break;
+        const item = state.queue[index];
+        let result;
+        try { result = await request; }
+        catch {
+          if (isCurrent() && rejectedItems.has(item)) continue;
+          break;
+        }
+        if (!isCurrent()) break;
+        index = state.queue.indexOf(item, tail.index + 1);
+        if (index < 0 || !result.src?.startsWith('data:')) break;
+        const audio = await prepareWebAudio(result, index, tail.audio.rate);
+        if (!isCurrent()) break;
+        index = state.queue.indexOf(item, tail.index + 1);
+        if (index < 0 || audioTracks.at(-1) !== tail) break;
+        scheduleAudioTrack(index, result, audio, tail.end, revision);
+      }
+    })().catch(() => {}).finally(() => {
+      if (audioPreparation === run) audioPreparation = null;
+    });
+  }
+  async function playWebAudio(result, revision, offset = 0) {
     pauseWebAudio();
     const run = state.webAudioRun;
     const context = primeAudioContext();
     if (!context) throw new Error('This browser cannot play Sonora audio.');
-    await context.resume();
-    if (revision !== state.revision || run !== state.webAudioRun) return false;
-    if (!state.webAudioBuffer || state.webAudioSourceData !== source) {
-      const decoded = decodedAudio?.source === source ? decodedAudio.buffer
-        : await context.decodeAudioData(bytesFromDataSource(source).buffer);
-      if (revision !== state.revision || run !== state.webAudioRun) return false;
-      decodedAudio = { source, buffer: decoded };
-      state.webAudioBuffer = decoded;
-      state.webAudioSourceData = source;
-      state.tempoBuffer = null;
-      state.tempoRate = null;
-    }
-    if (revision !== state.revision || run !== state.webAudioRun) return false;
-    const buffer = state.webAudioBuffer;
     const rate = Number(els.speed.value) || 1;
-    if (!state.tempoBuffer || state.tempoRate !== rate) {
-      if (rate === 1) state.tempoBuffer = buffer;
-      else {
-        const channels = Array.from({ length: buffer.numberOfChannels }, (_, index) => buffer.getChannelData(index));
-        const stretched = window.SonoraTempo.stretch(channels, buffer.sampleRate, rate);
-        const tempoBuffer = context.createBuffer(stretched.length, stretched[0].length, buffer.sampleRate);
-        stretched.forEach((channel, index) => tempoBuffer.copyToChannel(channel, index));
-        state.tempoBuffer = tempoBuffer;
+    const isCurrent = () => revision === state.revision && run === state.webAudioRun;
+    const audio = await Promise.all([context.resume(), prepareWebAudio(result, state.index, rate)])
+      .then(([, prepared]) => prepared, error => { if (isCurrent()) throw error; });
+    if (!isCurrent()) return false;
+    let next;
+    if (state.pendingRender && state.index === 0 && !state.queueOffset && audio.playable.duration < 2.5) {
+      prefetchAhead();
+      const index = nextReadableIndex(state.index);
+      const request = state.rendered.get(index);
+      if (request) {
+        let timer;
+        try {
+          next = await Promise.race([
+            request.then(async result => {
+              if (isCurrent() && result.src?.startsWith('data:')) {
+                return { index, result, audio: await prepareWebAudio(result, index, rate) };
+              }
+            }),
+            new Promise(resolve => { timer = setTimeout(resolve, 1500); })
+          ]);
+        } catch {} finally { clearTimeout(timer); }
       }
-      state.tempoRate = rate;
     }
-    const sourceNode = context.createBufferSource();
-    const startOffset = Math.max(0, Math.min(Number(offset) || 0, Math.max(0, buffer.duration - 0.001)));
-    sourceNode.buffer = state.tempoBuffer;
-    sourceNode.playbackRate.value = 1;
-    sourceNode.connect(context.destination);
-    state.webAudioSource = sourceNode;
-    state.webAudioStartedAt = context.currentTime;
-    state.webAudioOffset = startOffset;
-    state.webAudioRate = rate;
-    sourceNode.onended = () => {
-      if (state.webAudioSource !== sourceNode) return;
-      sourceNode.disconnect();
-      state.webAudioSource = null;
-      state.webAudioOffset = 0;
-      clearWebAudioTimer();
-      advanceQueue(revision);
-    };
-    sourceNode.start(0, startOffset / rate);
-    // A stop or a new page selection can happen in the same turn as start().
-    // Tear down a stale source before it gets a chance to speak.
-    if (revision !== state.revision || run !== state.webAudioRun) {
-      sourceNode.onended = null;
-      try { sourceNode.stop(); } catch {}
-      if (state.webAudioSource === sourceNode) state.webAudioSource = null;
-      clearWebAudioTimer();
-      return false;
-    }
-    clearWebAudioTimer();
-    state.webAudioTimer = setInterval(() => { if (!codeScrolling) updateProgress(webAudioPosition()); }, 250);
+    if (!isCurrent()) return false;
+    if (rate !== Number(els.speed.value)) return playWebAudio(result, revision, offset);
+    const track = scheduleAudioTrack(state.index, result, audio, 0, revision, offset);
+    activateAudioTrack(track);
+    if (next) scheduleAudioTrack(next.index, next.result, next.audio, track.end, revision);
+    state.webAudioTimer = setInterval(() => {
+      syncAudioTracks();
+      updateProgress(webAudioPosition());
+    }, 250);
     return true;
   }
   function pausePlayback() {
+    syncAudioTracks();
     savePosition();
     state.queueWaiting = false;
     stopWordFrames();
     pauseWebAudio();
     els.audio.pause();
-    // Prefetch should not keep using the voice while the reader is paused.
     for (const index of state.renderRequests.keys()) { cancelRender(index); state.rendered.delete(index); }
     if (state.pendingRender) {
-      // A render may still be waiting on the local model. Invalidate that
-      // request so its eventual response cannot start playback after pause.
       state.revision++;
       state.pendingRender = false;
       cancelRendered();
@@ -837,12 +927,25 @@
     if (comma < 0 || !source.slice(0, comma).includes(';base64')) return source;
     const metadata = source.slice(5, comma).split(';');
     const mime = metadata[0] || 'audio/wav';
-    const binary = atob(source.slice(comma + 1));
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    const bytes = bytesFromDataSource(source);
     const objectUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
     state.audioObjectUrl = objectUrl;
     return objectUrl;
+  }
+  function queuePart(text, cursor, code, opening, partial = false) {
+    const max = window.BookText.PROSE_LIMIT;
+    let limit = max;
+    for (;;) {
+      let part = window.SonoraPassages.nextPart(text, cursor, code, chunksFor, opening, limit);
+      if (!speech || !part) return part;
+      part = speech.completePart(text, part, partial);
+      if (part.text.length <= max && /^[\x00-\x7f]*$/.test(part.text) && !/https?:\/\//i.test(part.text)) return part;
+      const prepared = speech.prepare(part.text);
+      if (prepared.text.length <= max) return part;
+      const overflow = prepared.segments.find(segment => segment.spokenEnd > max);
+      const sourceLimit = overflow.start + (overflow.replacement ? 0 : max - overflow.spokenStart);
+      limit = Math.min(limit - 1, sourceLimit);
+    }
   }
   function queueFrom(blockIndex = 0, limit = MAX_PAGE_CHARS, blockOffset = 0, shortOpening = false) {
     ensureOrderedEntries();
@@ -853,10 +956,9 @@
       const blockText = entry.text.slice(0, remaining);
       let cursor = at === blockIndex ? blockOffset : 0;
       while (cursor < blockText.length) {
-        let part = window.SonoraPassages.nextPart(blockText, cursor, false, chunksFor, shortOpening && !queue.length ? window.BookText.openingChunksFor : null);
-        if (speech) part = speech.completePart(blockText, part);
+        const part = queuePart(blockText, cursor, false, shortOpening && !queue.length);
         if (!part) break;
-        queue.push({ text: part.text, blockIndex: entry.index, blockKey: entry.key, blockOffset: part.offset });
+        queue.push({ text: part.text, blockIndex: entry.index, blockKey: entry.key, blockOffset: part.offset, continues: continuesProse(blockText, part) });
         cursor = part.offset + part.text.length;
       }
       remaining -= blockText.length;
@@ -864,8 +966,6 @@
     return queue;
   }
   function* lazyQueue(entry, offset = 0) {
-    // Snapshot discovered blocks, but split only the current/next passage. The
-    // selected block is always first, even while background discovery runs.
     const selected = { ...entry };
     const following = [...entriesByKey.values()].filter(other => other.node !== entry.node
       && (compareNodes(entry.node, other.node) & Node.DOCUMENT_POSITION_FOLLOWING));
@@ -877,13 +977,11 @@
     for (let at = start; at < snapshot.length || !indexingDone || scopeRefreshes.size || dirtyScopes.size; at++) {
       if (at >= snapshot.length) { yield null; at--; continue; }
       const block = snapshot[at];
-      // A block selected earlier may already be known far beyond the scan.
-      // Wait for discovery to fill the gap before buffering that later block.
       if (at && !indexingDone && (!discoveryFrontier
         || (compareNodes(block.node, discoveryFrontier) & Node.DOCUMENT_POSITION_PRECEDING))) { yield null; at--; continue; }
       let cursor = at === start ? offset : 0, unfinishedUrl = false;
       while (cursor < block.text.length || block.partial) {
-        if (cursor >= block.text.length || !opening && block.partial && block.text.length - cursor < 1201) { yield null; continue; }
+        if (cursor >= block.text.length || !opening && block.partial && block.text.length - cursor <= window.BookText.PROSE_LIMIT) { yield null; continue; }
         if (unfinishedUrl) {
           const boundary = block.text.slice(cursor).search(/[\s<>]/u);
           if (boundary < 0) { cursor = block.text.length; if (!block.partial) break; yield null; continue; }
@@ -891,42 +989,40 @@
         }
         while (/\s/u.test(block.text[cursor] || '') && cursor < block.text.length) cursor++;
         if (cursor >= block.text.length) break;
-        let part = window.SonoraPassages.nextPart(block.text, cursor, block.kind === 'code', chunksFor, opening ? window.BookText.openingChunksFor : null);
-        if (speech) part = speech.completePart(block.text, part, block.partial);
+        const part = queuePart(block.text, cursor, block.kind === 'code', opening, block.partial);
         if (!part) break;
         opening = false;
-        yield { text: part.text, blockKey: block.key, blockIndex: block.index, blockOffset: part.offset };
+        yield { text: part.text, blockKey: block.key, blockIndex: block.index, blockOffset: part.offset,
+          continues: block.kind !== 'code' && continuesProse(block.text, part) };
         cursor = part.offset + part.text.length;
         unfinishedUrl = Boolean(part.urlContinues);
       }
     }
   }
-  // The backend renders one passage at a time in request order, so queueing a
-  // few passages ahead keeps a long passage from starting only when the short
-  // one before it ends. Abandoned requests are cancelled by trimRendered().
+  function continuesProse(text, part) {
+    return part.offset + part.text.length < text.length && !/[.!?…]["'”’)\]]*$/u.test(part.text);
+  }
   const PREFETCH_AHEAD = 8;
-  // Same rule as the narration worker: a passage needs a letter or digit.
   const hasReadableWords = text => /[\p{L}\p{N}]/u.test(text);
-  // The backend allows 6 pending jobs in all; one reader keeps at most 4 in flight.
   const MAX_IN_FLIGHT = 4;
   const retryable = error => error?.status === 429 || error?.status === 503;
   const rejectedContent = error => Number.isInteger(error?.status) && !retryable(error);
   const rejectedItems = new WeakSet();
+  const canReadPassage = item => hasReadableWords(item.text) && !rejectedItems.has(item);
   function prefetchAhead() {
     fillQueue();
-    // Short passages play for under a second, so look ahead by amount of speech
-    // (about a minute) as well as by count.
     let words = 0;
     const budget = 150 * (Number(els.speed.value) || 1);
     for (let at = state.index + 1; at <= state.index + PREFETCH_AHEAD && at < state.queue.length && words < budget; at++) {
       const text = state.queue[at].text;
-      if (!hasReadableWords(text) || rejectedItems.has(state.queue[at])) continue;
+      if (!canReadPassage(state.queue[at])) continue;
       words += text.split(/\s+/u).length;
       if (!state.rendered.has(at)) {
         if (state.renderRequests.size >= MAX_IN_FLIGHT) break;
         render(at).catch(() => {});
       }
     }
+    scheduleAudioAhead();
   }
   function fillQueue() {
     if (!state.queueIterator) return;
@@ -947,11 +1043,12 @@
     if (state.rendered.has(index)) return state.rendered.get(index);
     const requestId = `${state.revision}:${index}:${Math.random().toString(36).slice(2)}`;
     const prepared = speech?.prepare(item.text);
+    const voice = els.voice.value;
+    const priority = Math.max(0, index - state.index);
     const requested = () => [...state.renderRequests.values()].includes(requestId);
     const send = async () => {
-      // 429/503 mean the voice queue is full or still starting: retry later.
       for (let attempt = 0; ; attempt++) {
-        try { return await message({ type: 'sonora-render', requestId, text: prepared?.text || item.text, voice: els.voice.value }); }
+        try { return await message({ type: 'sonora-render', requestId, text: prepared?.text || item.text, voice, priority }); }
         catch (error) {
           if (!retryable(error) || attempt >= 40 || !requested()) throw error;
           await new Promise(resolve => setTimeout(resolve, Math.min(2000, 250 * (attempt + 1))));
@@ -970,7 +1067,6 @@
       return rejected;
     }).then(refill => {
       for (const [at, id] of state.renderRequests) if (id === requestId) state.renderRequests.delete(at);
-      // A render slot freed up: queue the next look-ahead passage.
       if (refill && !state.closed && (state.playing || state.pendingRender)) prefetchAhead();
     });
     return promise;
@@ -1000,7 +1096,6 @@
     if (state.closed || payload?.type !== 'sonora-render-ready') return;
     if (state.renderRequests.get(state.index) !== payload.requestId) return;
     prefetchAhead();
-    // Audio service setup must not delay sending the first render request.
     if (!state.audioContext) primeAudioContext();
   };
   chrome.runtime.onMessage?.addListener(renderReadyListener);
@@ -1028,8 +1123,7 @@
     state.queueWaiting = state.queueEnded = false;
     state.completed = false;
     state.playing = false;
-    if (!hasReadableWords(item.text) || rejectedItems.has(item)) {
-      // Emoji, symbols or lone citation marks have nothing to say: move on now.
+    if (!canReadPassage(item)) {
       state.pendingRender = false;
       advanceQueue(revision);
       return;
@@ -1042,8 +1136,6 @@
     els.audio.removeAttribute('src');
     els.audio.load();
     trimRendered(index);
-    revealPassage(currentEntry(), item);
-    markCurrentBlock(item.blockIndex, item.blockKey);
     updateTransport();
     if (!codeScrolling) setPanelProgress(0);
     setStatus(`Rendering passage ${passageLabel(index)}…`, 'busy');
@@ -1054,18 +1146,15 @@
       if (!result || typeof result.src !== 'string' || !result.src) {
         throw new Error('Sonora returned no playable audio.');
       }
-      wordTracker.prepare(currentEntry(), item, result.words);
       els.audio.pause();
       releaseAudioObjectUrl();
       resetWebAudio();
       const canUseWebAudio = typeof result.src === 'string' && result.src.startsWith('data:') && (window.AudioContext || window.webkitAudioContext);
       if (canUseWebAudio) {
         try {
-          if (!await playWebAudio(result.src, revision)) return;
+          if (!await playWebAudio(result, revision)) return;
         } catch (webAudioError) {
           if (revision !== state.revision) return;
-          // Keep a native-media fallback for browsers with an unusual WAV
-          // decoder or a disabled Web Audio output device.
           resetWebAudio();
           state.audioRevision = revision;
           els.audio.src = pageAudioSource(result.src);
@@ -1081,19 +1170,12 @@
         await els.audio.play();
       }
       if (revision !== state.revision) return;
-      state.pendingRender = false;
-      state.playing = true;
-      savePosition();
-      startWordFrames();
-      setStatus(`Playing passage ${passageLabel(index)}`, 'ready');
-      updateTransport();
-      state.renderFailures = 0;
+      showPlayingPassage(item, result);
       prefetchAhead();
     } catch (error) {
       if (revision !== state.revision) return;
       if (rejectedContent(error) && (state.renderFailures = (state.renderFailures || 0) + 1) <= 3
         && (index + 1 < state.queue.length || state.queueIterator)) {
-        // A passage the voice cannot render must not hold up the ones after it.
         state.pendingRender = false;
         advanceQueue(revision);
         return;
@@ -1103,6 +1185,19 @@
       updateTransport();
       setStatus(error.name === 'NotAllowedError' ? 'Audio is ready. Press play to start.' : error.message, 'error');
     }
+  }
+  function showPlayingPassage(item, result) {
+    state.pendingRender = false;
+    state.playing = true;
+    state.renderFailures = 0;
+    const entry = currentEntry();
+    wordTracker.prepare(entry, item, result.words);
+    if (activeHighlightEntry !== entry || entry?.kind === 'code') markCurrentBlock(item.blockIndex, item.blockKey);
+    revealPassage(entry, item);
+    savePosition();
+    if (wordFrame === null) startWordFrames();
+    setStatus(`Playing passage ${passageLabel()}`, 'ready');
+    updateTransport();
   }
   function startQueue(blockIndex = 0, blockOffset = 0, clickedEntry = null) {
     resumeRecord = resumeEntry = null;
@@ -1192,8 +1287,6 @@
         state.voiceTimer = setTimeout(() => { state.voiceTimer = null; checkVoice(); }, 200);
       } else {
         setStatus(data.message || 'Start the Sonora supervisor.', 'error');
-        // Keep checking so installing or restarting the local model takes
-        // effect without requiring the page reader to be reopened.
         state.voiceTimer = setTimeout(() => { state.voiceTimer = null; checkVoice(); }, 5000);
       }
     } catch {
@@ -1218,8 +1311,6 @@
     const entry = entriesByNode.get(block);
     if (!entry) return;
     if (isTextDirty(block)) {
-      // A click can beat the idle refresh. Read only this block's opening;
-      // background discovery will finish a large block without delaying audio.
       const updated = makeIncomingEntries([block], 2400)[0];
       if (!updated) return;
       characterCount += updated.text.length - entry.text.length;
@@ -1233,6 +1324,13 @@
     if (isGoogleDocsPage()) {
       event.preventDefault();
       event.stopPropagation();
+    }
+    const opening = entry.partial && entry.kind !== 'code' ? queuePart(entry.text, 0, false, true, true) : null;
+    if (opening && opening.offset + opening.text.length === entry.text.length && !/[.!?…]["'”’)\]]*$/u.test(opening.text)) {
+      completeClickedEntry(entry).then(() => {
+        if (!state.closed && token === clickRevision && entry.node.isConnected) startQueue(entry.index, 0, entry);
+      });
+      return;
     }
     startQueue(entry.index, 0, entry);
   }
@@ -1289,8 +1387,6 @@
     const edited = !isGoogleDocsPage() && activeEntry && !window.SonoraPassages.matchesPassage(activeEntry, activeItem);
     const changed = isGoogleDocsPage() ? docsDocumentChanged : navigated || edited;
     if (changed && state.queue.length) {
-      // Keep the selected queue through unrelated updates and DOM redraws.
-      // A new page or an edit to the spoken text ends the old session.
       state.revision++;
       state.queueWaiting = state.queueEnded = false;
       state.pendingStart = null;
@@ -1326,8 +1422,6 @@
     blockEntries = nextEntries;
     if (!isGoogleDocsPage()) scheduleCodeHover();
     if (!changed && isGoogleDocsPage() && state.queue.length) {
-      // Continue through newly rendered pages after the queued snapshot. Keys
-      // survive tile replacement and index shifts from earlier discoveries.
       const last = blockEntries.find(entry => entry.key === state.queue.at(-1).blockKey);
       if (last) {
         const remaining = MAX_PAGE_CHARS - state.queue.reduce((count, item) => count + item.text.length, 0);
@@ -1494,7 +1588,6 @@
     if (mutations) {
       checkContainmentChanges(records);
       invalidateGeometry(records);
-      // Class changes are observed only to keep the containment boundary safe.
       const siteClasses = value => String(value || '').split(/\s+/).filter(name => name && !name.startsWith('sonora-')).sort().join(' ');
       records = [...records].filter(record => record.type !== 'attributes' || record.attributeName !== 'class'
         || !isChatGPTPage() && siteClasses(record.oldValue) !== siteClasses(record.target.getAttribute('class')));
@@ -1503,7 +1596,7 @@
       records = window.SonoraPassages.contentMutations(records, root, source.root);
       if (!records.length && sourceUrl === location.href) return;
     }
-    wordTracker.invalidate();
+    if (!mutations || isGoogleDocsPage()) wordTracker.invalidate();
     if (mutations) {
       for (const record of records) {
         let node = record.target?.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
@@ -1514,8 +1607,6 @@
           if (node === source.root) break;
           node = parentOf(node);
         }
-        // Detached edits are not observed. Rediscover inserted subtrees from
-        // their live text, including blocks excluded by an earlier extraction.
         for (const added of record.addedNodes || []) {
           if (added.nodeType !== Node.ELEMENT_NODE) continue;
           insertedRoots.set(added, ++insertionEpoch);
@@ -1527,8 +1618,6 @@
       batch.scopes.forEach(scopeNode => {
         const key = window.SonoraPassages.scopeFor(scopeNode);
         const previous = dirtyScopes.get(key);
-        // Replacement records list both nodes. A removed copy must not hide
-        // the live turn, including across observer batches before the flush.
         if (!previous || !containsNode(source.root, previous) || containsNode(source.root, scopeNode)) dirtyScopes.set(key, scopeNode);
       });
       fullRefreshPending ||= batch.full;
@@ -1629,27 +1718,28 @@
         includeQueuedEntry(entry);
       }
     }
-    // Give the panel its first paint and install click handlers before indexing.
     discoveryHandle = setTimeout(batch, 50);
   }
   function includeQueuedEntry(entry) {
     const snapshot = state.queueBlocks;
-    if (!snapshot || !(compareNodes(snapshot[0].node, entry.node) & Node.DOCUMENT_POSITION_FOLLOWING)
-      || snapshot.some(block => block.key === entry.key)) return;
+    if (!snapshot) return;
+    const existing = snapshot.find(block => block.key === entry.key);
+    if (existing) {
+      if (existing.text === entry.text) existing.node = entry.node;
+      else if (existing.partial && entry.text.startsWith(existing.text)) Object.assign(existing, entry);
+      return;
+    }
+    if (!(compareNodes(snapshot[0].node, entry.node) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
     let low = 1, high = snapshot.length;
     while (low < high) {
       const middle = (low + high) >> 1;
       if (compareNodes(snapshot[middle].node, entry.node) & Node.DOCUMENT_POSITION_FOLLOWING) low = middle + 1;
       else high = middle;
     }
-    // Preserve the buffered reading order through earlier insertions. Adding
-    // before its tail could replay blocks already consumed by the iterator.
     const buffered = state.queue.at(-1);
     const tail = buffered && snapshot.find(block => block.key === buffered.blockKey);
     if (tail && (compareNodes(entry.node, tail.node) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
     snapshot.splice(low, 0, { ...entry });
-    // The old tail may already be buffered, leaving an exhausted iterator.
-    // Continue at newly appended content without replaying that buffered tail.
     if (!state.queueIterator && !state.completed && state.index >= 0) {
       state.queueIterator = queuedPassages(snapshot, 0, low, false);
     }
@@ -1665,8 +1755,6 @@
       const surface = googleDocsSurface(source.root);
       if (!surface?.closest('.kix-appview-editor')?.contains(event.target)) return;
       const entry = window.SonoraDocs.hitTest(blockEntries, event.clientX, event.clientY);
-      // Playback starts on pointerdown before Docs can replace the clicked
-      // annotation during its own selection gesture. Consume the later click.
       if (entry) { event.preventDefault(); event.stopPropagation(); }
       return;
     }
@@ -1741,8 +1829,6 @@
   document.addEventListener('wheel', wheelActivityListener, { capture: true, passive: true });
   const wordPositionListener = event => {
     if (!relevantScroll(event)) return;
-    // Scrolling is user-owned. Suspend geometry/paint until it settles; never
-    // materialize an off-screen turn just to follow an inaudible visual mark.
     lastPositionChange = performance.now();
     if (!state.queue.length && !codeHoverPoint?.block && !codeMarks.size) return;
     if (lastPositionChange > autoScrollUntil) followReading = false;
@@ -1774,8 +1860,6 @@
   window.addEventListener('popstate', scheduleBlockRefresh);
   window.addEventListener('hashchange', scheduleBlockRefresh);
   const pageObserver = new MutationObserver(records => {
-    // React can move the same conversation beneath new wrappers. Rebind the
-    // shallow ancestor watches without rediscovering its unchanged passages.
     if (source.root?.isConnected && records.some(record => !containsNode(source.root, record.target)
       && [...record.removedNodes].some(node => node.nodeType === 1 && node.contains(source.root)))) {
       observeSource();
@@ -1800,8 +1884,6 @@
       if (!shadow.host.isConnected || !containsNode(rootNode, shadow.host)) shadowRoots.delete(shadow);
       else pageObserver.observe(shadow, observerOptions);
     }
-    // Watch only direct child replacement on the ancestor chain. Sidebar and
-    // composer traffic outside the source needs no subtree observer.
     for (let ancestor = rootNode.parentElement; ancestor; ancestor = ancestor.parentElement) pageObserver.observe(ancestor, { childList: true });
     return true;
   };
@@ -1844,6 +1926,7 @@
         startWordFrames();
         updateTransport();
         setStatus(`Playing passage ${passageLabel()}`, 'ready');
+        prefetchAhead();
       }).catch(error => {
         if (revision === state.revision && !state.closed) setStatus(error.message, 'error');
       });
@@ -1855,6 +1938,7 @@
         startWordFrames();
         updateTransport();
         setStatus(`Playing passage ${passageLabel()}`, 'ready');
+        prefetchAhead();
       }).catch(error => {
         if (revision === state.revision && !state.closed) setStatus(error.message, 'error');
       });
@@ -1886,20 +1970,23 @@
     updateTransport();
     setStatus('Sonora audio could not be decoded by this browser.', 'error');
   });
+  function compactQueue(removed) {
+    if (removed < 32 || isGoogleDocsPage()) return;
+    trimRendered(removed);
+    state.queue.splice(0, removed);
+    state.queueOffset += removed;
+    state.rendered = new Map([...state.rendered].map(([index, value]) => [index - removed, value]));
+    state.renderRequests = new Map([...state.renderRequests].map(([index, value]) => [index - removed, value]));
+    state.index -= removed;
+    for (const track of audioTracks) track.index -= removed;
+  }
   function advanceQueue(revision = state.revision) {
     if (revision !== state.revision) return;
     state.playing = false;
     state.queueEnded = true;
     fillQueue();
     if (state.index + 1 < state.queue.length) {
-      if (state.index >= 31 && !isGoogleDocsPage()) {
-        const removed = state.index + 1;
-        state.queue.splice(0, removed);
-        state.queueOffset += removed;
-        state.rendered = new Map([...state.rendered].filter(([index]) => index >= removed).map(([index, value]) => [index - removed, value]));
-        state.renderRequests = new Map([...state.renderRequests].filter(([index]) => index >= removed).map(([index, value]) => [index - removed, value]));
-        state.index = -1;
-      }
+      compactQueue(state.index + 1);
       play(state.index + 1);
     }
     else if (state.queueIterator || !isGoogleDocsPage() && (scopeRefreshes.size || dirtyScopes.size || fullRefreshPending)) {
@@ -1923,7 +2010,11 @@
     }
   }
   function resumeDiscoveredQueue() {
-    if (!state.queueWaiting || state.closed) return;
+    if (state.closed) return;
+    if (!state.queueWaiting) {
+      if (state.playing && state.queueIterator && state.queue.length <= state.index + PREFETCH_AHEAD) prefetchAhead();
+      return;
+    }
     fillQueue();
     if (state.index + 1 < state.queue.length || !state.queueIterator) {
       state.queueWaiting = false;
@@ -1932,14 +2023,15 @@
   }
   els.speed.addEventListener('input', () => {
     applySpeed(els.speed.value, true);
+    syncAudioTracks();
     if (state.webAudioSource || (state.playing && state.webAudioBuffer)) {
       const position = webAudioPosition();
-      pauseWebAudio();
       const revision = state.revision;
       playWebAudio(state.webAudioSourceData, revision, position).then(started => {
         if (started && revision === state.revision && !state.closed) {
           state.playing = true;
           startWordFrames();
+          prefetchAhead();
         }
       }).catch(error => {
         if (revision !== state.revision || state.closed) return;
@@ -1987,7 +2079,6 @@
     resetWebAudio();
     state.audioContext?.close().catch(() => {});
     state.audioContext = null;
-    decodedAudio = null;
     releaseAudioObjectUrl();
     pageObserver.disconnect();
     shadowRoots.clear();
