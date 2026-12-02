@@ -1,344 +1,792 @@
 const PDF_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.5.136/pdf.min.mjs';
-const ZIP_URL = 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm';
-const $ = (id) => document.getElementById(id);
-const els = {
-  landing: $('landing-view'), reader: $('reader-view'), input: $('book-input'), sample: $('sample-btn'), reset: $('reset-btn'), railImport: $('rail-import'),
-  chip: $('engine-chip'), chipText: $('engine-chip').querySelector('span'), toast: $('toast'), bookTitle: $('book-title'), bookMeta: $('book-meta'), list: $('chapter-list'),
-  chapterTitle: $('chapter-title'), chapterSubtitle: $('chapter-subtitle'), progressCopy: $('progress-copy'), progressBar: $('reading-progress-bar'), bookText: $('book-text'),
-  voiceOrb: $('voice-orb'), voiceState: $('voice-state'), voiceDetail: $('voice-detail'), voiceSelect: $('voice-select'), listen: $('listen-btn'), audio: $('audio')
-};
+const $ = id => document.getElementById(id);
+const { cleanText, chunksFor, openingChunksFor } = window.BookText;
+const speech = window.speechSynthesis;
+const audio = $('audio');
+const bookText = $('book-text');
+const readingScroll = $('reading-scroll');
+const chapterList = $('chapter-list');
+const voice = $('voice-select');
+const listen = $('listen-btn');
+const speed = $('speed-options');
+const presets = [...speed.querySelectorAll('[data-rate]')];
+const contents = $('contents');
+const library = $('library');
+const systemTheme = matchMedia('(prefers-color-scheme: dark)');
 const state = {
-  book: null, current: 0, voiceReady: false, voiceState: 'loading', queue: [], queueIndex: -1,
-  playing: false, playback: 'idle', playbackRate: els.audio.playbackRate, activeEngine: null, words: [], currentPassage: '', generation: 0,
-  browserUtterance: null, pendingRender: null, nextRender: null, chapterText: '', paragraphTargets: [], queueOffsets: []
+  book: null, chapter: 0, passages: [], passage: 0, phase: 'idle', engine: null, generation: 0,
+  voiceStatus: 'checking', statusRequest: null, statusTimer: null,
+  pending: null, prefetched: null, words: [], utterance: null, browserOffset: 0, importing: false
 };
 
-function showToast(message, ms = 3800) { els.toast.textContent = message; els.toast.classList.add('show'); clearTimeout(showToast.timer); showToast.timer = setTimeout(() => els.toast.classList.remove('show'), ms); }
-function escapeHTML(value) { return value.replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function formatMinutes(chars) { return Math.max(1, Math.round(chars / 950)); }
-const { cleanText, chunksFor } = window.BookText;
-function paragraphs(text) { return text.split(/\n\s*\n/).map((p) => p.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean); }
-function buildChapters(raw) {
-  const text = cleanText(raw);
-  const lines = text.split('\n');
-  const markers = [];
-  let cursor = 0;
-  for (const line of lines) {
-    if (/^\s*(chapter\s+[0-9ivxlcdm]+(?:\s*[:.—-].*)?|book\s+[0-9ivxlcdm]+.*)$/i.test(line.trim()) && line.trim().length < 100) markers.push({ title: line.trim().replace(/\s+/g, ' '), at: cursor });
-    cursor += line.length + 1;
-  }
-  if (markers.length >= 2) {
-    return markers.map((marker, i) => {
-      const end = i + 1 < markers.length ? markers[i + 1].at : text.length;
-      const body = text.slice(marker.at + lines.slice(0, 0).join('').length, end).replace(/^.*?\n/, '').trim();
-      return { title: marker.title, text: body, chunks: chunksFor(body) };
-    }).filter((c) => c.text.length > 50);
-  }
-  const bodyParts = paragraphs(text); const result = []; let current = '';
-  for (const part of bodyParts) {
-    if (!current || (current + '\n\n' + part).length <= 11000) current += (current ? '\n\n' : '') + part;
-    else { result.push({ title: `Passage ${result.length + 1}`, text: current, chunks: chunksFor(current) }); current = part; }
-  }
-  if (current) result.push({ title: result.length ? `Passage ${result.length + 1}` : 'The beginning', text: current, chunks: chunksFor(current) });
-  return result.length ? result : [{title:'The beginning', text, chunks:chunksFor(text)}];
+function stored(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
 }
+
+function store(key, value) {
+  try { localStorage.setItem(key, value); } catch {}
+}
+
+function applyTheme(theme) {
+  const dark = theme === 'dark';
+  const label = dark ? 'Switch to light theme' : 'Switch to dark theme';
+  document.documentElement.dataset.theme = theme;
+  const button = $('theme-btn');
+  button.setAttribute('aria-label', label);
+  button.title = label;
+  button.querySelector('use').setAttribute('href', dark ? '#icon-sun' : '#icon-moon');
+}
+
+function followSystemTheme() {
+  applyTheme(stored('sonora.reader.theme') || (systemTheme.matches ? 'dark' : 'light'));
+}
+
+function paragraphs(text) {
+  return text.split(/\n\s*\n/).map(p => p.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
+}
+
+function buildChapters(text) {
+  const headings = [...text.matchAll(/^(?:chapter\s+[0-9ivxlcdm]+(?:\s*[:.\u2014-].*)?|book\s+[0-9ivxlcdm]+(?:\s+.*)?)$/gim)]
+    .filter(match => match[0].length < 100);
+  if (headings.length) {
+    const chapters = headings.map((heading, index) => ({
+      title: heading[0],
+      text: text.slice(heading.index + heading[0].length, headings[index + 1]?.index).trim()
+    })).filter(chapter => chapter.text);
+    const front = text.slice(0, headings[0].index).trim();
+    if (front) chapters.unshift({ title: 'Front matter', text: front });
+    if (chapters.length) return chapters;
+  }
+  const sections = [];
+  let section = '';
+  for (const paragraph of paragraphs(text)) {
+    if (section && section.length + paragraph.length + 2 > 11000) {
+      sections.push(section);
+      section = '';
+    }
+    section += (section ? '\n\n' : '') + paragraph;
+  }
+  if (section) sections.push(section);
+  return sections.map((body, index) => ({ title: sections.length === 1 ? 'The beginning' : `Section ${index + 1}`, text: body }));
+}
+
 async function parsePdf(file) {
-  const pdfjs = await import(PDF_URL); pdfjs.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.5.136/pdf.worker.min.mjs'; const pdf = await pdfjs.getDocument({data: await file.arrayBuffer()}).promise; let text = '';
-  for (let i = 1; i <= pdf.numPages; i++) { const page = await pdf.getPage(i); const content = await page.getTextContent(); text += content.items.map((item) => item.str).join(' ') + '\n\n'; }
-  return cleanText(text);
-}
-async function parseEpub(file) {
-  const JSZip = (await import(ZIP_URL)).default; const zip = await JSZip.loadAsync(await file.arrayBuffer());
-  const container = new DOMParser().parseFromString(await zip.file('META-INF/container.xml').async('text'), 'application/xml');
-  const rootfile = container.getElementsByTagName('rootfile')[0]?.getAttribute('full-path'); if (!rootfile) throw new Error('This EPUB has no readable package file.');
-  const opf = new DOMParser().parseFromString(await zip.file(rootfile).async('text'), 'application/xml'); const base = rootfile.includes('/') ? rootfile.slice(0, rootfile.lastIndexOf('/') + 1) : '';
-  const manifest = new Map(); for (const item of opf.getElementsByTagName('item')) manifest.set(item.getAttribute('id'), item.getAttribute('href'));
-  const spine = [...opf.getElementsByTagName('itemref')].filter(item => item.getAttribute('linear') !== 'no').map((item) => manifest.get(item.getAttribute('idref'))).filter(Boolean); let text = '';
-  for (const href of spine) {
-    const path = (base + decodeURIComponent(href.split('#')[0])).replaceAll('\\', '/').split('/').reduce((parts, part) => part === '..' ? parts.slice(0, -1) : part && part !== '.' ? [...parts, part] : parts, []).join('/');
-    const entry = zip.file(path); if (!entry) throw new Error('A chapter is missing from this EPUB.');
-    const doc = new DOMParser().parseFromString(await entry.async('text'), 'text/html');
-    doc.querySelectorAll('script, style, nav, head').forEach(node => node.remove());
-    doc.querySelectorAll('p, div, h1, h2, h3, li, br').forEach(node => node.append('\n\n'));
-    text += (doc.body?.textContent || '') + '\n\n';
+  let pdfjs;
+  try {
+    pdfjs = await import(PDF_URL);
+    pdfjs.GlobalWorkerOptions.workerSrc = PDF_URL.replace('pdf.min.mjs', 'pdf.worker.min.mjs');
+  } catch {
+    throw new Error('The PDF reader could not load. Connect to the internet, or import an EPUB or text copy.');
   }
-  return cleanText(text);
+  let pdf;
+  try {
+    pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+    const pages = [];
+    for (let index = 1; index <= pdf.numPages; index++) {
+      const page = await pdf.getPage(index);
+      const content = await page.getTextContent();
+      pages.push(content.items.map(item => item.str).join(' '));
+    }
+    return pages.join('\n\n');
+  } catch (error) {
+    if (error.name === 'PasswordException') throw new Error('This PDF is password protected. Import an unlocked copy.');
+    if (/worker|fetch|network/i.test(error.message)) {
+      throw new Error('The PDF reader could not load. Connect to the internet, or import an EPUB or text copy.');
+    }
+    throw new Error('This PDF could not be read. Try a fresh copy or export its text and import it as TXT.');
+  } finally {
+    await pdf?.destroy();
+  }
 }
-async function readBook(file, titleOverride = '') {
-  const ext = file.name.split('.').pop().toLowerCase(); let text;
-  if (ext === 'pdf') text = await parsePdf(file); else if (ext === 'epub') text = await parseEpub(file); else text = await file.text();
-  if (text.length < 80) throw new Error('I could not find enough readable text in that file.');
-  const title = titleOverride || file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
-  return { title: title.replace(/\b\w/g, (c) => c.toUpperCase()), text, chapters: buildChapters(text) };
+
+function epubPath(packagePath, href) {
+  const parts = packagePath.split('/').slice(0, -1);
+  for (const part of decodeURIComponent(href.split(/[?#]/)[0]).split('/')) {
+    if (part === '..') parts.pop();
+    else if (part && part !== '.') parts.push(part);
+  }
+  return parts.join('/');
 }
-function renderChapter() {
-  const chapter = state.book.chapters[state.current]; if (!chapter) return;
-  stopPlayback();
-  els.bookTitle.textContent = state.book.title; els.bookMeta.textContent = `${state.book.chapters.length} ${state.book.chapters.length === 1 ? 'passage' : 'chapters'} · ${formatMinutes(state.book.text.length)} min read`;
-  els.chapterTitle.textContent = chapter.title; els.chapterSubtitle.textContent = `${chapter.text.length.toLocaleString()} characters · ${chapter.chunks.length} listening ${chapter.chunks.length === 1 ? 'passage' : 'passages'}`;
-  els.progressCopy.textContent = `${state.current + 1} / ${state.book.chapters.length}`; els.progressBar.style.width = `${((state.current + 1) / state.book.chapters.length) * 100}%`;
-  els.list.innerHTML = state.book.chapters.map((item, i) => `<button class="chapter-item ${i === state.current ? 'active' : ''}" data-chapter="${i}" type="button"><span class="chapter-index">${String(i + 1).padStart(2, '0')}</span>${escapeHTML(item.title)}</button>`).join('');
-  els.bookText.innerHTML = paragraphs(chapter.text).map((p, i) => `<p data-passage="${i}" tabindex="0">${escapeHTML(p)}</p>`).join('');
-  // Use the same normalized text for speech offsets and the persistent chapter DOM.
-  state.chapterText = paragraphs(chapter.text).join('\n\n');
+
+function epubSection(markup, index) {
+  const template = document.createElement('template');
+  template.innerHTML = markup;
+  const content = template.content;
+  content.querySelectorAll('script, style, nav, link, meta, title, iframe, object, svg').forEach(node => node.remove());
+  content.querySelectorAll('p, div, section, blockquote, h1, h2, h3, h4, h5, h6, li, br').forEach(node => node.after('\n\n'));
+  const heading = content.querySelector('h1, h2, h3, h4, h5, h6');
+  const title = heading ? cleanText(heading.textContent).replace(/\s+/g, ' ') : '';
+  const text = cleanText(content.textContent);
+  if (!text) return null;
+  if (!title || !text.startsWith(title) || text === title) return { title: `Section ${index + 1}`, text };
+  return { title, text: text.slice(title.length).trim(), hasHeading: true };
+}
+
+async function parseEpub(file) {
+  let zip;
+  try {
+    await import('./vendor/jszip-3.10.1.min.js');
+    zip = await globalThis.JSZip.loadAsync(await file.arrayBuffer());
+  } catch {
+    throw new Error('This EPUB could not be opened. Try a fresh, DRM-free copy of the .epub file.');
+  }
+  async function xml(path) {
+    const source = await zip.file(path)?.async('text');
+    const document = new DOMParser().parseFromString(source || '', 'application/xml');
+    if (document.querySelector('parsererror')) throw new Error('This EPUB package is incomplete. Download or export a fresh copy.');
+    return document;
+  }
+  const container = await xml('META-INF/container.xml');
+  const packagePath = container.getElementsByTagNameNS('*', 'rootfile')[0]?.getAttribute('full-path');
+  const packageDoc = await xml(packagePath);
+  const meta = name => cleanText(packageDoc.getElementsByTagNameNS('http://purl.org/dc/elements/1.1/', name)[0]?.textContent || '');
+  const items = new Map([...packageDoc.getElementsByTagNameNS('*', 'item')].map(item => [item.getAttribute('id'), item]));
+  const chapters = [];
+  for (const ref of packageDoc.getElementsByTagNameNS('*', 'itemref')) {
+    if (ref.getAttribute('linear') === 'no') continue;
+    const item = items.get(ref.getAttribute('idref'));
+    const href = item?.getAttribute('href');
+    if (item?.getAttribute('properties')?.split(/\s+/).includes('nav')) continue;
+    if (item && !['application/xhtml+xml', 'text/html'].includes(item.getAttribute('media-type'))) continue;
+    try {
+      const entry = href && zip.file(epubPath(packagePath, href));
+      if (!entry) throw new Error();
+      const chapter = epubSection(await entry.async('text'), chapters.length);
+      if (chapter) chapters.push(chapter);
+    } catch {
+      throw new Error('A section in this EPUB could not be read. Try downloading or exporting a fresh, DRM-free copy.');
+    }
+  }
+  const text = chapters.map(chapter => chapter.hasHeading ? `${chapter.title}\n\n${chapter.text}` : chapter.text).join('\n\n');
+  return { title: meta('title'), author: meta('creator'), chapters, text };
+}
+
+async function readBook(file, sample = {}) {
+  const extension = file.name.split('.').at(-1).toLowerCase();
+  const filename = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ').trim();
+  let book;
+  if (extension === 'epub') {
+    book = await parseEpub(file);
+  } else {
+    const text = cleanText(extension === 'pdf' ? await parsePdf(file) : await file.text());
+    book = { text, chapters: buildChapters(text) };
+  }
+  if (!book.text || !book.chapters.length) {
+    const advice = {
+      pdf: 'If this is a scan, use OCR to add selectable text, then import it again.',
+      epub: 'Import a DRM-free EPUB with readable text, or export the book as TXT.'
+    };
+    throw new Error(`No readable text was found. ${advice[extension] || 'Choose a TXT or Markdown file with text.'}`);
+  }
+  return { ...book, title: book.title || filename || 'Untitled book', ...sample };
+}
+
+function positionKey(book) {
+  let hash = 2166136261;
+  const source = book.title + '\n' + book.text;
+  for (let index = 0; index < source.length; index++) hash = Math.imul(hash ^ source.charCodeAt(index), 16777619);
+  return `sonora.reader.position.${source.length}.${hash >>> 0}`;
+}
+
+function savePosition() {
+  const passage = state.passages[state.passage];
+  if (passage) store(state.book.key, JSON.stringify({ chapter: state.chapter, offset: passage.offset }));
+}
+
+function readPosition(key) {
+  try { return JSON.parse(stored(key)); } catch { return null; }
+}
+
+function displayTitle(title) {
+  return title.replace(/^chapter\s+[0-9ivxlcdm]+\s*[:.\u2014-]\s*(?=\S)/i, '').replace(/(?<=\w)\.$/, '');
+}
+
+function renderContents() {
+  const { book } = state;
+  $('book-title').textContent = book.title;
+  $('book-meta').textContent = `${book.chapters.length.toLocaleString()} ${book.chapters.length === 1 ? 'chapter' : 'chapters'}`;
+  chapterList.replaceChildren(...book.chapters.map((chapter, index) => {
+    const button = document.createElement('button');
+    const number = document.createElement('span');
+    number.className = 'chapter-index';
+    number.setAttribute('aria-hidden', 'true');
+    number.textContent = String(index + 1).padStart(2, '0');
+    button.className = 'chapter-item';
+    button.type = 'button';
+    button.dataset.chapter = index;
+    button.append(number, displayTitle(chapter.title));
+    return button;
+  }));
+}
+
+function renderChapter(index) {
+  state.chapter = index;
+  const chapter = state.book.chapters[index];
+  $('chapter-title').textContent = displayTitle(chapter.title);
+  $('chapter-position').textContent = `Chapter ${index + 1} of ${state.book.chapters.length}`;
+  chapterList.querySelector('[aria-current]')?.removeAttribute('aria-current');
+  chapterList.children[index].setAttribute('aria-current', 'true');
+
   let offset = 0;
-  state.paragraphTargets = [...els.bookText.children].map(node => {
-    const target = { node, start: offset, end: offset + node.textContent.length };
-    offset = target.end + 2;
-    return target;
-  });
-  els.voiceState.textContent = 'Ready when you are'; els.voiceDetail.textContent = state.voiceReady ? 'Local voice · click to begin' : 'Browser voice · click to begin';
-  els.list.querySelectorAll('[data-chapter]').forEach((button) => button.addEventListener('click', () => { state.current = Number(button.dataset.chapter); renderChapter(); }));
+  state.passages = [];
+  bookText.replaceChildren(...paragraphs(chapter.text).map((paragraph, index) => {
+    const node = document.createElement('p');
+    node.textContent = paragraph;
+    node.tabIndex = 0;
+    node.dataset.passage = state.passages.length;
+    const chunks = index === 0 ? openingChunksFor(paragraph) : chunksFor(paragraph);
+    let from = 0;
+    for (const text of chunks) {
+      const start = paragraph.indexOf(text, from);
+      state.passages.push({ text, node, start, offset: offset + start });
+      from = start + text.length;
+    }
+    offset += paragraph.length + 2;
+    return node;
+  }));
+  state.passage = 0;
+  readingScroll.scrollTop = 0;
 }
-function showReader(book) { state.book = book; state.current = 0; els.landing.hidden = true; els.reader.hidden = false; els.reset.hidden = false; renderChapter(); }
-function setChip(mode, text) { els.chip.className = `engine-chip ${mode}`; els.chipText.textContent = text; }
-async function checkVoice() {
-  try { const response = await fetch('/api/narration/status'); const data = await response.json(); state.voiceReady = data.ready; state.voiceState = data.state; setChip(data.ready ? 'ready' : data.state === 'loading' ? 'loading' : 'fallback', data.ready ? 'local voice ready' : data.state === 'loading' ? 'warming local voice' : 'browser voice fallback'); }
-  catch { state.voiceReady = false; state.voiceState = 'fallback'; setChip('fallback', 'browser voice fallback'); }
+
+function showReader(book) {
+  book.key = positionKey(book);
+  const saved = readPosition(book.key);
+  state.book = book;
+  $('landing-view').hidden = true;
+  $('reader-view').hidden = $('transport').hidden = $('contents-btn').hidden = $('conversion-actions').hidden = false;
+  $('reader-book-title').textContent = book.title;
+  $('reader-author').textContent = book.author || '';
+  $('reader-author').hidden = !book.author;
+  renderContents();
+  const chapter = Number.isInteger(saved?.chapter) && book.chapters[saved.chapter] ? saved.chapter : 0;
+  renderChapter(chapter);
+  const index = Math.max(0, state.passages.findIndex(passage => passage.offset === saved?.offset));
+  $('chapter-title').focus({ preventScroll: true });
+  selectPassage(index, { reveal: index > 0, notice: index > 0 || chapter > 0 ? 'Saved passage' : '' });
 }
-function setTextHighlight(name, start, length) {
+
+function importStatus(message, error = false) {
+  const status = $('import-status');
+  status.dataset.error = String(error);
+  status.textContent = message;
+  status.hidden = !message;
+}
+
+async function importBook(load, label) {
+  if (state.importing) return;
+  state.importing = true;
+  importStatus(`Opening ${label}…`);
+  try {
+    showReader(await load());
+    importStatus('');
+  } catch (error) {
+    importStatus(`${label} · ${error.message}`, true);
+  } finally {
+    state.importing = false;
+  }
+}
+
+async function loadSample() {
+  const response = await fetch('moby-dick.txt');
+  if (!response.ok) throw new Error('The sample could not be loaded. Reload the studio and try again.');
+  const text = await response.text();
+  const start = text.lastIndexOf('\nCHAPTER 1. Loomings.', text.indexOf('Call me Ishmael.'));
+  const end = text.indexOf('*** END OF THE PROJECT GUTENBERG EBOOK', start);
+  const file = new File([text.slice(Math.max(0, start), end < 0 ? undefined : end)], 'moby-dick.txt');
+  return readBook(file, { title: 'Moby-Dick', author: 'Herman Melville' });
+}
+
+function passageRange(passage, start, length) {
+  const range = new Range();
+  range.setStart(passage.node.firstChild, passage.start + start);
+  range.setEnd(passage.node.firstChild, passage.start + start + length);
+  return range;
+}
+
+function highlight(name, range) {
   if (!globalThis.CSS?.highlights || !globalThis.Highlight) return;
-  CSS.highlights.delete(name);
-  if (!Number.isFinite(start) || !(length > 0)) return;
-  const targets = state.paragraphTargets.filter(target => target.end > start && target.start < start + length);
-  if (!targets.length) return;
-  const first = targets[0], last = targets.at(-1), range = document.createRange();
-  range.setStart(first.node.firstChild, Math.max(0, start - first.start));
-  range.setEnd(last.node.firstChild, Math.min(last.node.textContent.length, start + length - last.start));
-  CSS.highlights.set(name, new Highlight(range));
+  if (range) CSS.highlights.set(name, new Highlight(range));
+  else CSS.highlights.delete(name);
 }
-function highlightPassage(chunk) {
-  state.currentPassage = chunk;
-  setTextHighlight('sonora-word');
-  setTextHighlight('sonora-passage', state.queueOffsets[state.queueIndex], chunk.length);
+
+function markPassage() {
+  const passage = state.passages[state.passage];
+  if (passage) highlight('sonora-passage', passageRange(passage, 0, passage.text.length));
 }
-function highlightWord(time) {
-  const word = state.words.find(word => time >= word.start && time < word.end);
-  setTextHighlight('sonora-word', word ? state.queueOffsets[state.queueIndex] + word.textOffset : undefined, word?.length);
+
+function markWord(start, length) {
+  const passage = state.passages[state.passage];
+  const count = Math.min(length, passage.text.length - start);
+  highlight('sonora-word', count > 0 && start >= 0 ? passageRange(passage, start, count) : null);
 }
-async function generateChunk(text, voice, signal) {
-  const response = await fetch('/api/narration/render', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({text, voice}), signal});
-  const data = await response.json(); if (!response.ok) throw new Error(data.error || 'The local voice could not render this passage.'); return data;
+
+function revealPassage() {
+  const passage = state.passages[state.passage];
+  const position = passageRange(passage, 0, 1).getBoundingClientRect();
+  const scrollport = readingScroll.getBoundingClientRect();
+  if (position.top < scrollport.top + 15 || position.bottom > scrollport.bottom - 34) {
+    readingScroll.scrollTop += position.top - scrollport.top - 26;
+  }
 }
-function renderRequest(index) {
-  const controller = new AbortController();
-  const request = { index, text: state.queue[index], voice: els.voiceSelect.value, generation: state.generation, controller };
-  // Speculation may fail before it is consumed. Keep the rejection handled until
-  // this request becomes current, when its error can be shown to the listener.
-  request.result = generateChunk(request.text, request.voice, controller.signal).then(data => ({data}), error => ({error}));
-  return request;
+
+function updateProgress() {
+  const progress = $('passage-progress');
+  if (state.phase === 'complete') progress.value = 1;
+  else if (state.engine === 'local' && Number.isFinite(audio.duration) && audio.duration > 0) progress.value = audio.currentTime / audio.duration;
+  else if (state.engine === 'browser') progress.value = state.browserOffset / state.passages[state.passage].text.length;
+  else progress.value = 0;
 }
-function cancelNextRender() {
-  state.nextRender?.controller.abort();
-  state.nextRender = null;
+
+function setPlayback(phase, message) {
+  state.phase = phase;
+  const status = $('voice-state');
+  status.dataset.error = String(phase === 'error');
+  const text = message || (phase === 'pending' ? preparingMessage() : {
+    idle: 'Ready to read', playing: 'Playing', paused: 'Paused',
+    complete: 'Chapter complete', error: 'Playback failed. Try again.'
+  }[phase]);
+  if (status.textContent !== text) status.textContent = text;
+  const label = ({
+    pending: 'Cancel', playing: 'Pause', paused: 'Resume', error: 'Retry'
+  })[phase] || (text === 'Saved passage' ? 'Resume' : 'Play');
+  listen.querySelector('span').textContent = label;
+  listen.querySelector('use').setAttribute('href', phase === 'playing' ? '#icon-pause' : phase === 'pending' ? '#icon-close' : '#icon-play');
+  listen.setAttribute('aria-label', phase === 'pending' ? 'Cancel preparation' : label);
+  updateProgress();
 }
-function preserveAudioRate() {
-  state.playbackRate = els.audio.playbackRate;
-  // Native src/load resets playbackRate to defaultPlaybackRate. Keep both at
-  // the user's rate so source changes cannot reset speed or cancel playback.
-  els.audio.defaultPlaybackRate = state.playbackRate;
+
+function preparingMessage() {
+  if (state.engine === 'browser') return 'Starting browser voice…';
+  return ['ready', 'unavailable'].includes(state.voiceStatus) ? 'Preparing passage…' : 'Starting local voice…';
 }
-function changeAudioRate() {
-  // defaultPlaybackRate and source loads also queue ratechange events. Only
-  // an actual change from the retained rate invalidates rendering.
-  if (els.audio.playbackRate === state.playbackRate) return;
-  preserveAudioRate();
-  if (state.playback === 'pending') stopPlayback();
-  else cancelNextRender();
+
+function checkVoice() {
+  clearTimeout(state.statusTimer);
+  state.statusRequest ||= (async () => {
+    try {
+      const response = await fetch('/api/narration/status', { signal: AbortSignal.timeout(6000) });
+      const data = response.ok ? await response.json() : {};
+      state.voiceStatus = data.ready ? 'ready' : data.state === 'loading' ? 'loading' : 'unavailable';
+    } catch {
+      state.voiceStatus = 'unavailable';
+    }
+    state.statusRequest = null;
+    if (state.phase === 'pending' && state.engine === 'local') setPlayback('pending');
+    if (state.voiceStatus === 'loading' || state.phase === 'pending' && state.engine === 'local') {
+      state.statusTimer = setTimeout(checkVoice, 1500);
+    }
+  })();
 }
-function prefetchNext() {
-  if (state.activeEngine !== 'local' || state.queueIndex + 1 >= state.queue.length || state.nextRender) return;
-  state.nextRender = renderRequest(state.queueIndex + 1);
-}
-function setPlayback(playback) {
-  state.playback = playback;
-  state.playing = playback === 'playing';
-  updatePlayingUI();
-}
+
 function playbackError(error, generation) {
   if (generation !== state.generation) return;
   stopPlayback();
-  els.voiceState.textContent = 'Could not play this passage';
-  showToast(error.message);
+  setPlayback('error', error.message);
 }
-async function playLocal() {
-  const generation = state.generation, chunk = state.queue[state.queueIndex]; if (!chunk) return;
-  setPlayback('pending');
-  els.voiceState.textContent = state.queue.length > 1 ? `Preparing passage ${state.queueIndex + 1} of ${state.queue.length}` : 'Preparing your chapter'; els.voiceDetail.textContent = 'Kokoro · local neural voice';
-  let request = state.nextRender;
-  state.nextRender = null;
-  if (request && (request.index !== state.queueIndex || request.text !== chunk || request.voice !== els.voiceSelect.value || request.generation !== generation)) {
-    request.controller.abort(); request = null;
-  }
-  request ||= renderRequest(state.queueIndex);
-  state.pendingRender = request;
+
+async function generatePassage(text, selectedVoice, priority, signal) {
+  let response;
   try {
-    const {data: rendered, error} = await request.result;
-    if (generation !== state.generation || request.controller.signal.aborted) return;
-    // A user rate change can precede its queued native ratechange event.
-    changeAudioRate();
-    if (generation !== state.generation) return;
-    if (error) throw error;
-    state.words = rendered.words || []; highlightPassage(chunk);
-    els.audio.src = rendered.audioUrl; els.audio.currentTime = 0;
-    await els.audio.play();
-    if (generation !== state.generation) return;
-    state.pendingRender = null;
-    setPlayback('playing');
-    els.voiceState.textContent = `Playing passage ${state.queueIndex + 1} of ${state.queue.length}`;
-    prefetchNext();
-  } catch (error) { playbackError(error, generation); }
-}
-function playBrowser() {
-  const chunk = state.queue[state.queueIndex]; if (!chunk || !('speechSynthesis' in window)) return showToast('This browser does not provide speech synthesis.');
-  const generation = state.generation, utterance = new SpeechSynthesisUtterance(chunk);
-  const current = () => generation === state.generation && state.browserUtterance === utterance;
-  utterance.rate = .94;
-  setPlayback('pending'); highlightPassage(chunk);
-  els.voiceState.textContent = 'Preparing browser voice'; els.voiceDetail.textContent = 'Browser voice';
-  utterance.onstart = () => { if (current()) { setPlayback('playing'); els.voiceState.textContent = `Playing passage ${state.queueIndex + 1} of ${state.queue.length}`; } };
-  utterance.onend = () => { if (current()) finishChunk(); };
-  utterance.onerror = () => { if (current()) playbackError(new Error('The browser voice could not read this passage.'), generation); };
-  utterance.onboundary = event => { if (current() && state.playing) setTextHighlight('sonora-word', state.queueOffsets[state.queueIndex] + event.charIndex, event.charLength || 3); };
-  state.browserUtterance = utterance;
-  // cancel() discards utterances but preserves the synthesizer's paused flag.
-  speechSynthesis.resume(); speechSynthesis.speak(utterance);
-}
-function startQueue(offset = 0) {
-  stopPlayback();
-  state.queue = chunksFor(state.chapterText.slice(offset));
-  state.queueOffsets = state.queue.map(chunk => { const start = state.chapterText.indexOf(chunk, offset); offset = start + chunk.length; return start; });
-  state.queueIndex = 0;
-  state.activeEngine = els.voiceSelect.value === 'browser' || !state.voiceReady ? 'browser' : 'local';
-  if (state.activeEngine === 'browser') playBrowser(); else playLocal();
-}
-function playPassage(index = 0) { startQueue(state.paragraphTargets[index]?.start || 0); }
-function listenChapter() { startQueue(); }
-function finishChunk() {
-  if (!state.playing) return;
-  if (state.queueIndex + 1 < state.queue.length) {
-    state.queueIndex++;
-    if (state.activeEngine === 'browser') playBrowser(); else playLocal();
-  } else {
-    stopPlayback(); els.voiceState.textContent = 'Chapter complete'; els.voiceDetail.textContent = 'Choose another passage to continue';
+    response = await fetch('/api/narration/render', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, voice: selectedVoice, priority }), signal
+    });
+  } catch {
+    throw new Error('Could not reach the local voice. Check that Sonora is running, then retry.');
   }
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data?.audioUrl) throw new Error(data?.error || 'Could not prepare local audio. Try again.');
+  return data;
 }
-function stopPlayback() {
+
+function renderRequest(index, priority) {
+  const controller = new AbortController();
+  const selectedVoice = voice.value;
+  const result = generatePassage(state.passages[index].text, selectedVoice, priority, controller.signal)
+    .then(data => ({ data }), error => ({ error }));
+  return { index, controller, result };
+}
+
+function stopPlayback(keepPrepared = false) {
   state.generation++;
-  state.pendingRender?.controller.abort(); state.pendingRender = null; cancelNextRender();
-  state.browserUtterance = null; state.activeEngine = null; state.queueIndex = -1; state.words = []; state.currentPassage = '';
-  window.speechSynthesis?.cancel(); preserveAudioRate(); els.audio.pause(); els.audio.removeAttribute('src'); els.audio.load();
-  setTextHighlight('sonora-word'); setTextHighlight('sonora-passage');
-  setPlayback('idle'); els.voiceState.textContent = 'Listening stopped'; els.voiceDetail.textContent = 'Click a paragraph or listen again';
+  state.pending?.controller.abort();
+  state.pending = null;
+  if (!keepPrepared) {
+    state.prefetched?.controller.abort();
+    state.prefetched = null;
+  }
+  if (state.engine === 'browser') speech.cancel();
+  state.utterance = null;
+  state.engine = null;
+  state.words = [];
+  audio.pause();
+  if (audio.hasAttribute('src')) {
+    audio.removeAttribute('src');
+    audio.load();
+  }
+  highlight('sonora-word');
+  highlight('sonora-passage');
 }
-async function toggleListening() {
-  if (state.playback === 'pending') { stopPlayback(); return; }
-  if (state.playback === 'playing') {
-    if (state.activeEngine === 'browser') speechSynthesis.pause(); else els.audio.pause();
-    setPlayback('paused'); els.voiceState.textContent = 'Listening paused';
-  } else if (state.playback === 'paused') {
-    const generation = state.generation;
-    try {
-      if (state.activeEngine === 'browser') speechSynthesis.resume();
-      else { setPlayback('pending'); await els.audio.play(); }
-      if (generation !== state.generation) return;
-      setPlayback('playing'); els.voiceState.textContent = `Playing passage ${state.queueIndex + 1} of ${state.queue.length}`;
-    } catch (error) { playbackError(error, generation); }
-  } else listenChapter();
-}
-function updatePlayingUI() {
-  const pending = state.playback === 'pending', paused = state.playback === 'paused';
-  els.voiceOrb.classList.toggle('is-playing', state.playing); els.listen.classList.toggle('is-playing', state.playing);
-  els.listen.setAttribute('aria-busy', String(pending));
-  els.listen.querySelector('span:last-child').textContent = pending ? 'Cancel preparation' : state.playing ? 'Pause listening' : paused ? 'Resume listening' : 'Listen to chapter';
-  els.listen.querySelector('.play-icon').textContent = pending ? '×' : state.playing ? 'Ⅱ' : '▶';
-}
-async function loadSample() {
-  els.sample.disabled = true; showToast('Loading a public-domain copy of Moby-Dick…', 2000);
+
+async function playLocal(generation) {
+  let request = state.prefetched;
+  state.prefetched = null;
+  if (request && request.index !== state.passage) {
+    request.controller.abort();
+    request = null;
+  }
+  request ||= renderRequest(state.passage, 0);
+  state.pending = request;
+  checkVoice();
+  const { data, error } = await request.result;
+  if (generation !== state.generation) return;
+  state.pending = null;
+  if (error) return playbackError(error, generation);
   try {
-    const response = await fetch('moby-dick.txt');
-    const text = await response.text();
-    // The Gutenberg edition has a contents list before the actual chapters.
-    const beginning = text.lastIndexOf('\nCHAPTER 1. Loomings.', text.indexOf('Call me Ishmael.'));
-    const file = new File([beginning >= 0 ? text.slice(beginning) : text], 'moby-dick.txt', { type: 'text/plain' });
-    showReader(await readBook(file, 'Moby-Dick'));
-  } catch (error) { showToast(error.message); } finally { els.sample.disabled = false; }
+    state.words = data.words || [];
+    audio.src = data.audioUrl;
+    await audio.play();
+    if (generation !== state.generation) return;
+    setPlayback('playing');
+    if (state.passage + 1 < state.passages.length) state.prefetched = renderRequest(state.passage + 1, 2);
+  } catch (error) {
+    playbackError(error, generation);
+  }
 }
-els.input.addEventListener('change', async () => { const file = els.input.files?.[0]; if (!file) return; try { showToast(`Reading ${file.name}…`, 3000); showReader(await readBook(file)); } catch (error) { showToast(error.message); } finally { els.input.value = ''; } });
-els.sample.addEventListener('click', loadSample);
-els.reset.addEventListener('click', () => { stopPlayback(); els.reader.hidden = true; els.landing.hidden = false; els.reset.hidden = true; });
-els.railImport.addEventListener('click', () => els.input.click());
-els.listen.addEventListener('click', toggleListening);
+
+function playBrowser(generation) {
+  if (!speech?.getVoices().length) {
+    playbackError(new Error('No browser voices are installed. Select Heart or Bella and try again.'), generation);
+    return;
+  }
+  const passage = state.passages[state.passage];
+  const offset = state.browserOffset;
+  const utterance = new SpeechSynthesisUtterance(passage.text.slice(offset));
+  const current = () => generation === state.generation && utterance === state.utterance;
+  utterance.rate = audio.defaultPlaybackRate;
+  utterance.onstart = () => { if (current()) setPlayback('playing'); };
+  utterance.onend = () => { if (current()) finishPassage(); };
+  utterance.onerror = () => {
+    if (current()) playbackError(new Error('The browser voice could not read this passage. Try Heart or Bella.'), generation);
+  };
+  utterance.onboundary = event => {
+    if (!current() || state.phase !== 'playing') return;
+    state.browserOffset = offset + event.charIndex;
+    markWord(state.browserOffset, event.charLength || 1);
+    updateProgress();
+  };
+  state.utterance = utterance;
+  speech.resume();
+  speech.speak(utterance);
+}
+
+async function startPlayback() {
+  if (!state.passages[state.passage]) return;
+  const generation = state.generation;
+  if (state.phase === 'paused' && state.engine) {
+    try {
+      if (state.engine === 'browser') speech.resume();
+      else {
+        setPlayback('pending', 'Resuming…');
+        await audio.play();
+      }
+      if (generation === state.generation) setPlayback('playing');
+    } catch (error) {
+      playbackError(error, generation);
+    }
+    return;
+  }
+  state.engine = voice.value === 'browser' ? 'browser' : 'local';
+  setPlayback('pending');
+  markPassage();
+  savePosition();
+  if (state.engine === 'browser') playBrowser(generation);
+  else await playLocal(generation);
+}
+
+function pausePlayback() {
+  if (state.phase === 'pending') {
+    stopPlayback();
+    markPassage();
+    setPlayback('idle', 'Preparation canceled');
+    return;
+  }
+  if (state.phase !== 'playing') return;
+  if (state.engine === 'browser') speech.pause();
+  else audio.pause();
+  setPlayback('paused');
+}
+
+function selectPassage(index, { reveal = false, play = false, keepPrepared = false, paused = false, notice = '' } = {}) {
+  stopPlayback(keepPrepared);
+  state.passage = index;
+  state.browserOffset = 0;
+  const count = state.passages.length;
+  $('passage-copy').textContent = `Passage ${index + 1} of ${count}`;
+  $('previous-btn').setAttribute('aria-disabled', String(!index && !state.chapter));
+  $('next-btn').setAttribute('aria-disabled', String(index + 1 === count && state.chapter + 1 === state.book.chapters.length));
+  if (!play) setPlayback(paused ? 'paused' : 'idle', notice);
+  savePosition();
+  if (index || notice || play) markPassage();
+  if (reveal) revealPassage();
+  if (play) startPlayback();
+}
+
+function movePassage(direction) {
+  const play = ['pending', 'playing'].includes(state.phase);
+  const paused = state.phase === 'paused';
+  const index = state.passage + direction;
+  if (index >= 0 && index < state.passages.length) {
+    selectPassage(index, { reveal: true, play, paused, keepPrepared: play && direction === 1 });
+    return;
+  }
+  const chapter = state.chapter + direction;
+  if (!state.book.chapters[chapter]) return;
+  renderChapter(chapter);
+  selectPassage(direction === 1 ? 0 : state.passages.length - 1, { reveal: direction === -1, play, paused });
+}
+
+function finishPassage() {
+  if (state.phase !== 'playing') return;
+  if (state.passage + 1 < state.passages.length) {
+    selectPassage(state.passage + 1, { play: true, keepPrepared: true });
+  } else {
+    stopPlayback();
+    setPlayback('complete');
+  }
+}
+
+function toggleListening() {
+  if (state.phase === 'playing' || state.phase === 'pending') {
+    pausePlayback();
+  } else if (state.phase === 'complete') {
+    selectPassage(0, { reveal: true, play: true });
+  } else {
+    startPlayback();
+  }
+}
+
+function setSpeed(rate) {
+  if (!(rate >= 1 && rate <= 3)) return;
+  const label = `${rate}×`;
+  $('speed-range').value = rate;
+  $('speed-value').textContent = label;
+  $('speed-label').textContent = label;
+  $('speed-label').setAttribute('aria-label', `Playback speed, ${label}`);
+  for (const button of presets) button.setAttribute('aria-pressed', String(Number(button.dataset.rate) === rate));
+  audio.defaultPlaybackRate = audio.playbackRate = rate;
+  store('sonora.reader.rate', rate);
+
+  if (state.engine === 'browser') {
+    const resume = state.phase !== 'paused';
+    stopPlayback();
+    markPassage();
+    if (resume) startPlayback();
+  }
+}
+
 function selectParagraph(event) {
   if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
+  if (event.type === 'click' && !window.getSelection()?.isCollapsed) return;
   const paragraph = event.target.closest('[data-passage]');
-  if (!paragraph || !els.bookText.contains(paragraph)) return;
+  if (!paragraph) return;
   if (event.type === 'keydown') event.preventDefault();
-  playPassage(Number(paragraph.dataset.passage));
+  selectPassage(Number(paragraph.dataset.passage), { play: true });
 }
-els.bookText.addEventListener('click', selectParagraph);
-els.bookText.addEventListener('keydown', selectParagraph);
-els.audio.addEventListener('timeupdate', () => { if (state.activeEngine === 'local' && state.playing) highlightWord(els.audio.currentTime); });
-els.audio.addEventListener('ended', () => { if (state.activeEngine === 'local') finishChunk(); });
-els.audio.addEventListener('error', () => { if (state.activeEngine === 'local') playbackError(new Error('The local audio could not be played.'), state.generation); });
-els.audio.addEventListener('ratechange', changeAudioRate);
-els.voiceSelect.addEventListener('change', stopPlayback);
-window.addEventListener('pagehide', stopPlayback);
+
+function libraryStatus(message) {
+  const status = $('library-status');
+  status.textContent = message;
+  status.hidden = !message;
+}
+
+async function fetchJson(url, options, failure) {
+  const response = await fetch(url, options).catch(() => { throw new Error(failure); });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || failure);
+  return result;
+}
+
 async function exportBook(preview) {
-  if (!state.book) return;
   const button = $(preview ? 'preview-btn' : 'export-btn');
   button.disabled = true;
+  libraryStatus('Saving conversion…');
   try {
-    const voice = els.voiceSelect.value === 'browser' ? 'af_heart' : els.voiceSelect.value;
-    const text = preview ? state.book.chapters[state.current].text : state.book.text;
-    const response = await fetch('/api/books', { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text, title: state.book.title + (preview ? ' — Preview' : ''), voice, preview }) });
-    const job = await response.json();
-    if (!response.ok) throw new Error(job.error || 'Could not start conversion.');
-    showToast(job.state === 'complete' ? 'Your MP3 is ready below.' : 'Conversion saved. You can close this page while it runs.');
-    await refreshJobs(); $('library').scrollIntoView({ behavior: 'smooth' });
-  } catch (error) { showToast(error.message); }
-  finally { button.disabled = false; }
+    const text = preview ? state.book.chapters[state.chapter].text : state.book.text;
+    const title = state.book.title + (preview ? ' — Preview' : '');
+    const job = await fetchJson('/api/books', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, title, voice: voice.value === 'browser' ? 'af_heart' : voice.value, preview })
+    }, 'Could not start conversion. Try again.');
+    libraryStatus(job.state === 'complete' ? 'Your MP3 is ready.' : 'Conversion saved.');
+    await refreshJobs();
+    $('library-status').scrollIntoView({ block: 'nearest' });
+  } catch (error) {
+    libraryStatus(error.message);
+  } finally {
+    button.disabled = false;
+  }
 }
+
 async function refreshJobs() {
   try {
-    const response = await fetch('/api/books');
-    if (!response.ok) return;
-    const { jobs } = await response.json();
+    const { jobs } = await fetchJson('/api/books', {}, 'Could not load conversions.');
     const list = $('job-list');
-    // Preserve audio playback while progress updates elsewhere in the list.
     for (const job of jobs) {
       let row = list.querySelector(`[data-job="${job.id}"]`);
       if (row && row.dataset.state === job.state && row.dataset.completed === String(job.completed)) continue;
-      if (!row) { row = document.createElement('div'); row.className = 'job-row'; row.dataset.job = job.id; list.append(row); }
-      row.dataset.state = job.state; row.dataset.completed = job.completed;
-      const status = job.state === 'complete' ? `${job.duration < 60 ? Math.round(job.duration) + ' sec' : Math.round(job.duration / 60) + ' min'} · ${(job.length / 1048576).toFixed(1)} MB`
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'job-row';
+        row.dataset.job = job.id;
+        list.append(row);
+      }
+      row.dataset.state = job.state;
+      row.dataset.completed = job.completed;
+      const info = document.createElement('div');
+      const title = document.createElement('strong');
+      const status = document.createElement('p');
+      title.textContent = job.title;
+      status.textContent = job.state === 'complete'
+        ? `${job.duration < 60 ? Math.round(job.duration) + ' sec' : Math.round(job.duration / 60) + ' min'} · ${(job.length / 1048576).toFixed(1)} MB`
         : job.state === 'failed' ? job.error : `${job.state} · ${job.completed} / ${job.total} passages`;
-      row.innerHTML = `<div><strong>${escapeHTML(job.title)}</strong><p>${escapeHTML(status || '')}</p></div>`;
+      info.append(title, status);
+      row.replaceChildren(info);
       if (job.state === 'complete') {
-        const audio = document.createElement('audio'); audio.controls = true; audio.preload = 'none'; audio.src = job.audioUrl; row.append(audio);
-        const link = document.createElement('a'); link.href = job.audioUrl; link.textContent = 'Download MP3'; link.className = 'secondary-button'; row.append(link);
+        const player = document.createElement('audio');
+        player.controls = true;
+        player.preload = 'none';
+        player.src = job.audioUrl;
+        const link = document.createElement('a');
+        link.href = job.audioUrl;
+        link.textContent = 'Download MP3';
+        link.className = 'secondary-button';
+        row.append(player, link);
       } else if (job.state === 'failed') {
-        const retry = document.createElement('button'); retry.className = 'secondary-button'; retry.textContent = 'Retry saved job';
-        retry.onclick = async () => { await fetch(`/api/books/${job.id}/retry`, { method: 'POST' }); await refreshJobs(); }; row.append(retry);
+        const retry = document.createElement('button');
+        retry.className = 'secondary-button';
+        retry.textContent = 'Retry saved job';
+        retry.onclick = async () => {
+          try {
+            await fetchJson(`/api/books/${job.id}/retry`, { method: 'POST' }, 'Could not retry this job.');
+            await refreshJobs();
+          } catch (error) {
+            libraryStatus(error.message);
+          }
+        };
+        row.append(retry);
       } else {
-        const progress = document.createElement('progress'); progress.max = job.total; progress.value = job.completed; row.append(progress);
+        const progress = document.createElement('progress');
+        progress.setAttribute('aria-label', `Conversion progress for ${job.title}`);
+        progress.max = job.total;
+        progress.value = job.completed;
+        row.append(progress);
       }
     }
     $('empty-library').hidden = jobs.length > 0;
-  } catch { /* Progress polling resumes when the server is reachable. */ }
+  } catch (error) {
+    libraryStatus(error.message);
+  }
 }
+
+function updateBrowserVoice() {
+  const option = voice.querySelector('[value="browser"]');
+  option.hidden = option.disabled = !speech?.getVoices().length;
+}
+
+document.querySelectorAll('[data-import]').forEach(button => button.addEventListener('click', () => $('book-input').click()));
+$('book-input').addEventListener('change', event => {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  input.value = '';
+  if (file) importBook(() => readBook(file), file.name);
+});
+$('sample-btn').addEventListener('click', () => importBook(loadSample, 'Moby-Dick'));
+$('contents-btn').addEventListener('click', () => {
+  contents.showModal();
+  chapterList.querySelector('[aria-current="true"]')?.focus();
+});
+chapterList.addEventListener('click', event => {
+  const button = event.target.closest('[data-chapter]');
+  if (!button || Number(button.dataset.chapter) === state.chapter) return;
+  renderChapter(Number(button.dataset.chapter));
+  selectPassage(0);
+});
+$('library-btn').addEventListener('click', () => {
+  library.showModal();
+  refreshJobs();
+});
 $('preview-btn').addEventListener('click', () => exportBook(true));
 $('export-btn').addEventListener('click', () => exportBook(false));
 $('copy-feed').addEventListener('click', async () => {
   try {
-    const response = await fetch('/api/feed'); const data = await response.json();
-    if (!response.ok) throw new Error('Could not load your feed.');
-    $('feed-url').value = data.feedUrl; $('feed-url').hidden = false;
-    try { await navigator.clipboard.writeText(data.feedUrl); showToast('Private RSS URL copied. Add it by URL in your podcast app.'); }
-    catch { $('feed-url').select(); showToast('Copy the private RSS URL shown below.'); }
-  } catch (error) { showToast(error.message); }
+    const { feedUrl } = await fetchJson('/api/feed', {}, 'Could not load your private feed.');
+    const field = $('feed-url');
+    field.value = feedUrl;
+    field.hidden = false;
+    try {
+      await navigator.clipboard.writeText(feedUrl);
+      libraryStatus('Private RSS URL copied.');
+    } catch {
+      field.focus();
+      field.select();
+      libraryStatus('Copy the private RSS URL from the selected field.');
+    }
+  } catch (error) {
+    libraryStatus(error.message);
+  }
 });
-checkVoice(); refreshJobs();
-setInterval(refreshJobs, 3000);
-setInterval(() => { if (!state.voiceReady) checkVoice(); }, 5000);
+
+listen.addEventListener('click', toggleListening);
+$('previous-btn').addEventListener('click', () => movePassage(-1));
+$('next-btn').addEventListener('click', () => movePassage(1));
+bookText.addEventListener('click', selectParagraph);
+bookText.addEventListener('keydown', selectParagraph);
+voice.addEventListener('change', () => {
+  const phase = state.phase;
+  stopPlayback();
+  state.browserOffset = 0;
+  markPassage();
+  if (phase === 'pending') startPlayback();
+  else setPlayback(phase === 'idle' ? 'idle' : 'paused');
+});
+audio.addEventListener('timeupdate', () => {
+  if (state.engine !== 'local' || state.phase !== 'playing') return;
+  updateProgress();
+  const word = state.words.find(word => audio.currentTime >= word.start && audio.currentTime < word.end);
+  markWord(word?.textOffset, word?.length);
+});
+audio.addEventListener('ended', () => { if (state.engine === 'local') finishPassage(); });
+audio.addEventListener('error', () => {
+  if (state.engine === 'local' && audio.error) playbackError(new Error('Could not play local audio. Retry this passage.'), state.generation);
+});
+$('speed-range').addEventListener('input', event => setSpeed(Number(event.target.value)));
+presets.forEach(button => button.addEventListener('click', () => {
+  setSpeed(Number(button.dataset.rate));
+  speed.open = false;
+  $('speed-label').focus();
+}));
+document.addEventListener('click', event => { if (!speed.contains(event.target)) speed.open = false; });
+speed.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && speed.open) {
+    speed.open = false;
+    $('speed-label').focus();
+  }
+});
+$('theme-btn').addEventListener('click', () => {
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  applyTheme(theme);
+  store('sonora.reader.theme', theme);
+});
+window.addEventListener('pagehide', () => {
+  stopPlayback();
+  if (state.book) setPlayback('idle', 'Saved passage');
+  clearTimeout(state.statusTimer);
+});
+speech?.addEventListener('voiceschanged', updateBrowserVoice);
+systemTheme.addEventListener('change', followSystemTheme);
+followSystemTheme();
+setSpeed(Number(stored('sonora.reader.rate')) || 1);
+updateBrowserVoice();
+checkVoice();
+setInterval(() => { if (library.open) refreshJobs(); }, 3000);
