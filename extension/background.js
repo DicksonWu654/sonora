@@ -334,7 +334,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const studio = message.player === 'studio';
       if (studio) {
         const url = new URL(sender.url);
-        if (sender.frameId !== 0 || url.origin !== await serverUrl() || url.pathname !== '/') {
+        if (sender.frameId !== 0 || url.origin !== await serverUrl()) {
           sendResponse({ ok: false, error: 'The studio playback bridge is limited to the configured local reader.' });
           return;
         }

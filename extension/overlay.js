@@ -1,5 +1,5 @@
 (() => {
-  const OVERLAY_VERSION = '0.4.19';
+  const OVERLAY_VERSION = '0.4.20';
   if (window.__sonoraOverlay) {
     if (window.__sonoraOverlay.version === OVERLAY_VERSION) {
       window.__sonoraOverlay.toggle();
@@ -413,6 +413,7 @@
   let followReading = false, autoScrollUntil = -Infinity;
   let clickRevision = 0;
   const priorityReaders = new Map();
+  let playbackRate = 1;
   els.audio.preservesPitch = true;
   updateClickMode();
   applySpeed(els.speed.value);
@@ -486,15 +487,18 @@
       result?.catch?.(() => {});
     } catch {}
   }
-  function applySpeed(value, persist = false) {
-    const rate = speed.normalizeSpeed(value);
+  function showSpeed(rate) {
     els.speed.value = String(rate);
     els.speedValue.textContent = els.speedToggle.textContent = els.miniSpeed.textContent = speed.formatSpeed(rate);
     els.speedToggle.setAttribute('aria-label', `Playback speed ${speed.formatSpeed(rate)}`);
     for (const button of els.speeds.querySelectorAll('[data-speed]')) button.setAttribute('aria-pressed', String(Number(button.dataset.speed) === rate));
-    els.audio.playbackRate = rate;
-    if (persist) saveSetting('sonoraSpeed', rate);
-    return rate;
+  }
+  function applySpeed(value, persist = false) {
+    playbackRate = speed.normalizeSpeed(value);
+    showSpeed(playbackRate);
+    els.audio.playbackRate = playbackRate;
+    if (persist) saveSetting('sonoraSpeed', playbackRate);
+    return playbackRate;
   }
   function loadSettings() {
     try {
@@ -795,6 +799,7 @@
   let audioPreparation = null;
   function pauseWebAudio() {
     state.webAudioRun++;
+    audioPreparation = null;
     state.webAudioOffset = webAudioPosition();
     state.webAudioSource = null;
     clearWebAudioTimer();
@@ -919,9 +924,9 @@
   function scheduleAudioAhead() {
     const run = state.webAudioRun;
     const revision = state.revision;
-    if (!audioTracks.length || audioPreparation === run) return;
-    audioPreparation = run;
-    const isCurrent = () => revision === state.revision && run === state.webAudioRun && audioTracks.length > 0;
+    if (!audioTracks.length || audioPreparation) return;
+    const preparation = audioPreparation = {};
+    const isCurrent = () => audioPreparation === preparation && revision === state.revision && run === state.webAudioRun && audioTracks.length > 0;
     (async () => {
       while (isCurrent()) {
         const tail = audioTracks.at(-1);
@@ -945,7 +950,7 @@
         scheduleAudioTrack(index, result, audio, tail.end, revision);
       }
     })().catch(() => {}).finally(() => {
-      if (audioPreparation === run) audioPreparation = null;
+      if (audioPreparation === preparation) audioPreparation = null;
     });
   }
   async function playWebAudio(result, revision, offset = 0) {
@@ -953,7 +958,7 @@
     const run = state.webAudioRun;
     const context = primeAudioContext();
     if (!context) throw new Error('This browser cannot play Sonora audio.');
-    const rate = Number(els.speed.value) || 1;
+    const rate = playbackRate;
     const isCurrent = () => revision === state.revision && run === state.webAudioRun;
     const audio = await Promise.all([context.resume(), prepareWebAudio(result, state.index, rate)])
       .then(([, prepared]) => prepared, error => { if (isCurrent()) throw error; });
@@ -964,13 +969,16 @@
       prefetchAhead();
       const index = nextReadableIndex(state.index);
       const request = state.rendered.get(index);
+      const item = state.queue[index];
+      const stillQueued = () => state.queue[index] === item && state.rendered.get(index) === request;
       if (request) {
         let timer;
         try {
           next = await Promise.race([
             request.then(async result => {
-              if (isCurrent() && result.src?.startsWith('data:')) {
-                return { index, result, audio: await prepareWebAudio(result, index, rate) };
+              if (isCurrent() && stillQueued() && result.src?.startsWith('data:')) {
+                const audio = await prepareWebAudio(result, index, rate);
+                if (stillQueued()) return { index, item, request, result, audio };
               }
             }),
             new Promise(resolve => { timer = setTimeout(resolve, highSpeed ? 3500 : 1500); })
@@ -979,10 +987,12 @@
       }
     }
     if (!isCurrent()) return false;
-    if (rate !== Number(els.speed.value)) return playWebAudio(result, revision, offset);
+    if (rate !== playbackRate) return playWebAudio(result, revision, offset);
     const track = scheduleAudioTrack(state.index, result, audio, 0, revision, offset);
     activateAudioTrack(track);
-    if (next && !requiresRefresh(state.queue[next.index])) scheduleAudioTrack(next.index, next.result, next.audio, track.end, revision);
+    if (next && state.queue[next.index] === next.item && state.rendered.get(next.index) === next.request && !requiresRefresh(next.item)) {
+      scheduleAudioTrack(next.index, next.result, next.audio, track.end, revision);
+    }
     state.webAudioTimer = setInterval(() => {
       syncAudioTracks();
       updateProgress(webAudioPosition());
@@ -1111,7 +1121,7 @@
   function prefetchAhead() {
     fillQueue();
     let words = 0;
-    const rate = Number(els.speed.value) || 1;
+    const rate = playbackRate;
     const budget = (rate >= 2.5 ? 210 : 150) * rate;
     const limit = rate >= 2.5 ? 5 : MAX_IN_FLIGHT;
     for (let at = state.index + 1; at <= state.index + PREFETCH_AHEAD && at < state.queue.length && words < budget; at++) {
@@ -1250,7 +1260,7 @@
       if (failure) throw failure;
       if (documentPort && !ownsPlayback && !await claimPlayback(revision)) return;
       const request = render(index);
-      if (Number(els.speed.value) >= 2.5) prefetchAhead();
+      if (playbackRate >= 2.5) prefetchAhead();
       const result = await request;
       if (revision !== state.revision) return;
       if (!result || typeof result.src !== 'string' || !result.src) {
@@ -1269,14 +1279,14 @@
           state.audioRevision = revision;
           els.audio.src = pageAudioSource(result.src);
           els.audio.currentTime = 0;
-          els.audio.playbackRate = Number(els.speed.value);
+          els.audio.playbackRate = playbackRate;
           await els.audio.play().catch(error => { throw error || webAudioError; });
         }
       } else {
         state.audioRevision = revision;
         els.audio.src = pageAudioSource(result.src);
         els.audio.currentTime = 0;
-        els.audio.playbackRate = Number(els.speed.value);
+        els.audio.playbackRate = playbackRate;
         await els.audio.play();
       }
       if (revision !== state.revision) return;
@@ -1284,14 +1294,18 @@
       prefetchAhead();
     } catch (error) {
       if (revision !== state.revision) return;
-      state.pendingRender = false;
       state.playing = false;
       state.failure = error;
-      updateTransport();
       const cause = error.status === 422 ? 'This passage cannot be narrated'
         : error.status === 429 ? 'Voice is busy'
         : error.name === 'NotAllowedError' ? 'Playback needs a click' : error.message;
       setStatus(cause || 'Could not play this passage', 'error');
+    } finally {
+      if (revision === state.revision && !state.playing) {
+        state.pendingRender = false;
+        if (!state.failure) setStatus('Paused', 'ready');
+        updateTransport();
+      }
     }
   }
   function showPlayingPassage(item, result) {
@@ -1515,10 +1529,11 @@
     entriesByScope.clear();
     characterCount = entryCount = codeEntryCount = 0;
     nextEntries.forEach(indexEntry);
-    const activeItem = state.queue[state.index >= 0 ? state.index : (state.pendingStart ?? 0)];
-    const activeEntry = activeItem && nextEntries.find(entry => entry.key === activeItem.blockKey);
-    const edited = !isGoogleDocsPage() && activeEntry && !window.SonoraPassages.matchesPassage(activeEntry, activeItem);
-    const changed = isGoogleDocsPage() ? docsDocumentChanged : navigated || edited;
+    const activeIndex = state.index >= 0 ? state.index : (state.pendingStart ?? 0);
+    const activeItem = state.queue[activeIndex];
+    const activeEntry = activeItem && entriesByKey.get(activeItem.blockKey);
+    const edited = activeEntry && !window.SonoraPassages.matchesPassage(activeEntry, activeItem);
+    const changed = edited || (isGoogleDocsPage() ? docsDocumentChanged : navigated);
     if (changed && state.queue.length) {
       state.revision++;
       state.queueWaiting = state.queueEnded = false;
@@ -1553,18 +1568,12 @@
       if (isGoogleDocsPage()) node.classList.add('sonora-docs-passage');
       knownBlocks.add(node);
     }));
+    const docsQueueChanged = !changed && isGoogleDocsPage() && activeEntry &&
+      (nextEntries.length !== blockEntries.length || nextEntries.some((entry, index) =>
+        entry.key !== blockEntries[index].key || entry.text !== blockEntries[index].text));
     blockEntries = nextEntries;
     if (!isGoogleDocsPage()) scheduleCodeHover();
-    if (!changed && isGoogleDocsPage() && state.queue.length) {
-      const last = blockEntries.find(entry => entry.key === state.queue.at(-1).blockKey);
-      if (last) {
-        const remaining = MAX_PAGE_CHARS - state.queue.reduce((count, item) => count + item.text.length, 0);
-        const queued = new Set(state.queue.map(item => item.blockKey));
-        const added = queueFrom(last.index + 1, Math.max(0, remaining)).filter(item => !queued.has(item.blockKey));
-        state.queue.push(...added);
-        if (added.length && state.playing) prefetchAhead();
-      }
-    }
+    if (docsQueueChanged) reconcileDocsQueue(activeIndex, activeEntry);
     if (!changed && state.index >= 0) {
       const item = state.queue[state.index];
       markCurrentBlock(item?.blockIndex, item?.blockKey);
@@ -1574,6 +1583,24 @@
     pageText = updatedText.slice(0, MAX_PAGE_CHARS);
     updateMeta();
     if (isGoogleDocsPage() && state.ready && !state.queue.length) setStatus(readyMessage(), blockEntries.length ? 'ready' : 'error');
+  }
+  function reconcileDocsQueue(index, entry) {
+    const current = state.queue[index];
+    const offset = current.blockOffset + current.text.length;
+    const used = state.queue.slice(0, index + 1).reduce((count, item) => count + item.text.length, 0);
+    const continuation = queueFrom(entry.index, Math.max(0, MAX_PAGE_CHARS - used + offset), offset);
+    let shared = 0;
+    while (shared < continuation.length && index + 1 + shared < state.queue.length) {
+      const old = state.queue[index + 1 + shared], next = continuation[shared];
+      if (old.blockKey !== next.blockKey || old.blockOffset !== next.blockOffset || old.text !== next.text || old.continues !== next.continues) break;
+      shared++;
+    }
+    const cut = index + 1 + shared;
+    if (cut === state.queue.length && shared === continuation.length) return;
+    discardFutureAudio(cut);
+    state.queue = state.queue.slice(0, cut).concat(continuation.slice(shared));
+    if (state.playing || state.pendingRender) prefetchAhead();
+    updateTransport();
   }
   function markReadable(node, entry) {
     knownBlocks.add(node);
@@ -1740,6 +1767,15 @@
       if (!records.length && sourceUrl === location.href) return;
     }
     if (!mutations || isGoogleDocsPage()) wordTracker.invalidate();
+    if (isGoogleDocsPage() && mutations && records.some(record => {
+      const target = record.target.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
+      return target?.closest?.('svg g[role="paragraph"]') &&
+        (record.type !== 'attributes' || record.attributeName === 'aria-label');
+    })) {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshBlocks();
+      return;
+    }
     if (mutations) {
       for (const record of records) {
         let node = record.target?.nodeType === Node.TEXT_NODE ? record.target.parentElement : record.target;
@@ -2085,7 +2121,7 @@
   });
   const shadowRoots = new Set();
   const observerOptions = { childList: true, subtree: true, characterData: true, attributes: true, attributeOldValue: true,
-    attributeFilter: ['hidden', 'aria-hidden', 'style', 'open', ...(!isChatGPTPage() || visibilityStyle && CHATGPT_CONTAINMENT === 'coarse' ? ['class'] : [])] };
+    attributeFilter: ['hidden', 'aria-hidden', 'style', 'open', ...(isGoogleDocsPage() ? ['aria-label'] : []), ...(!isChatGPTPage() || visibilityStyle && CHATGPT_CONTAINMENT === 'coarse' ? ['class'] : [])] };
   function observeShadow(shadow) {
     if (shadowRoots.has(shadow)) return;
     shadowRoots.add(shadow);
@@ -2179,7 +2215,7 @@
     } else { primeAudioContext(); startQueue(0); }
   });
   function unscheduleAudio(index) {
-    state.webAudioRun++;
+    audioPreparation = null;
     const cuts = audioTracks.findIndex(track => track.index >= index);
     if (cuts >= 0) for (const { node } of audioTracks.splice(cuts)) {
       node.onended = null;
@@ -2291,8 +2327,11 @@
       advanceQueue();
     }
   }
-  els.speed.addEventListener('input', () => {
+  els.speed.addEventListener('input', () => showSpeed(speed.normalizeSpeed(els.speed.value)));
+  function changeSpeed() {
+    const previous = playbackRate;
     applySpeed(els.speed.value, true);
+    if (playbackRate === previous) return;
     syncAudioTracks();
     if (state.webAudioSource || (state.playing && state.webAudioBuffer)) {
       const position = webAudioPosition();
@@ -2311,7 +2350,8 @@
       });
     }
     updateTransport();
-  });
+  }
+  els.speed.addEventListener('change', changeSpeed);
   function resumeWithVoice() {
     const index = state.index;
     const item = state.queue[index];
@@ -2384,8 +2424,14 @@
     if (state.ready) play(0);
     else { state.pendingStart = 0; updateTransport(); checkVoice(); }
   }
+  const siteLayerSelector = 'dialog[open], [aria-modal="true"], :popover-open';
+  function siteLayerOpen() {
+    return [document, ...shadowRoots].some(tree => [...tree.querySelectorAll(siteLayerSelector)].some(node =>
+      node.checkVisibility({ visibilityProperty: true, opacityProperty: true })));
+  }
   const panelKey = event => {
-    if (event.key === 'Escape' && !els.panel.hidden && (document.activeElement === root || !event.defaultPrevented && !document.activeElement?.closest(window.SonoraPassages.editableSelector))) {
+    if (event.key === 'Escape' && !event.defaultPrevented && !els.panel.hidden &&
+        (event.composedPath().includes(root) || !document.activeElement?.closest(window.SonoraPassages.editableSelector) && !siteLayerOpen())) {
       if (!els.settings.hidden || !els.speeds.hidden) {
         const trigger = els.settings.hidden ? els.speedToggle : els.settingsToggle;
         setDrawer();
@@ -2410,7 +2456,7 @@
   els.speedToggle.addEventListener('click', () => setDrawer(false, els.speeds.hidden));
   els.speeds.addEventListener('click', event => {
     const rate = event.target.closest('[data-speed]')?.dataset.speed;
-    if (rate) { els.speed.value = rate; els.speed.dispatchEvent(new Event('input')); }
+    if (rate) { els.speed.value = rate; changeSpeed(); }
   });
   els.minimize.addEventListener('click', () => setMinimized(true, true));
   els.expand.addEventListener('click', () => setMinimized(false));
