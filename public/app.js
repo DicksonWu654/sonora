@@ -485,7 +485,7 @@ function stopPlayback(keepPrepared = false) {
   highlight('sonora-passage');
 }
 
-async function playLocal(generation, bufferOpening) {
+async function playLocal(generation) {
   const prepared = state.prefetched;
   state.prefetched = null;
   const index = state.passage;
@@ -512,8 +512,6 @@ async function playLocal(generation, bufferOpening) {
   }
   if (generation !== state.generation) return;
   if (result.error) return playbackError(result.error, generation);
-  if (bufferOpening) await state.prefetched?.result;
-  if (generation !== state.generation) return;
   try {
     audio = request.player;
     state.words = result.data.words || [];
@@ -574,7 +572,7 @@ async function startPlayback(joining = false) {
   markPassage();
   savePosition();
   if (state.engine === 'browser') playBrowser(generation);
-  else await playLocal(generation, !joining);
+  else await playLocal(generation);
 }
 
 function pausePlayback() {
