@@ -150,7 +150,15 @@ function prefetchNext() {
   if (state.activeEngine !== 'local' || state.queueIndex + 1 >= state.queue.length || state.nextRender) return;
   state.nextRender = renderRequest(state.queueIndex + 1);
 }
+function connectPlaybackOwnership() {
+  if (!connectPlaybackOwnership.connected) {
+    connectPlaybackOwnership.connected = true;
+    window.addEventListener('sonora-studio-pause', () => { if (state.playback === 'playing' || state.playback === 'pending') toggleListening(); });
+  }
+  if (state.playback !== 'playing') window.dispatchEvent(new Event('sonora-studio-playback'));
+}
 function setPlayback(playback) {
+  if ((playback === 'pending' || playback === 'playing') && state.playback !== 'pending') connectPlaybackOwnership();
   state.playback = playback;
   state.playing = playback === 'playing';
   updatePlayingUI();

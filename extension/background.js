@@ -7,7 +7,15 @@ const MAX_AUDIO_BYTES = 32 * 1024 * 1024;
 let menuTask = Promise.resolve();
 const renderControllers = new Map();
 const readerPorts = new Map(), tabReaders = new Map(), tabTasks = new Map();
-let readerWrites = Promise.resolve();
+let readerWrites = Promise.resolve(), permissionWrites = Promise.resolve(), ownershipWrites = Promise.resolve();
+const permissionTabs = new Map();
+const permissionsLoaded = chrome.storage.session?.get('sonoraPermissionTabs').then(saved => {
+  for (const [id, prompt] of Object.entries(saved.sonoraPermissionTabs || {})) permissionTabs.set(Number(id), prompt);
+}).catch(() => {}) || Promise.resolve();
+function savePermissions() {
+  permissionWrites = permissionWrites.catch(() => {}).then(() => chrome.storage.session?.set({ sonoraPermissionTabs: Object.fromEntries(permissionTabs) }));
+  return permissionWrites;
+}
 const readersLoaded = chrome.storage.session?.get('sonoraReaders').then(saved => {
   for (const [tabId, reader] of Object.entries(saved.sonoraReaders || {})) tabReaders.set(Number(tabId), reader);
 }).catch(() => {}) || Promise.resolve();
@@ -39,6 +47,18 @@ chrome.runtime.onConnect?.addListener(port => {
 chrome.tabs?.onRemoved?.addListener(tabId => {
   cancelDocument(`${tabId}:`);
   readersLoaded.then(() => { tabReaders.delete(tabId); saveReaders(); });
+  permissionsLoaded.then(async () => {
+    const prompt = permissionTabs.get(tabId);
+    if (!prompt) return;
+    permissionTabs.delete(tabId);
+    await savePermissions();
+    const host = await chrome.tabs.get(prompt.tabId).catch(() => null);
+    if (host?.url !== prompt.url) return;
+    await chrome.scripting.executeScript({ target: { tabId: prompt.tabId, frameIds: [0] }, func: () => {
+      window.__sonoraOverlay?.setFrameChoice?.({ embedded: true });
+      window.__sonoraOverlay?.setFrameNotice?.('Access request closed.');
+    } }).catch(() => {});
+  });
 });
 chrome.webNavigation?.onCommitted?.addListener(details => { if (details.frameId === 0) cancelDocument(`${details.tabId}:`); });
 const FETCH_TIMEOUT_MS = 30000;
@@ -151,16 +171,29 @@ async function disposeReader(reader) {
 }
 async function activateReader(tab, frame, notice = '', choice = null, toggle = true) {
   await Promise.all([readersLoaded, ownerLoaded]);
-  const next = {tab: {id: tab.id}, frameId: frame.frameId || 0, documentId: frame.documentId};
+  const next = {tab: {id: tab.id}, frameId: frame.frameId || 0, documentId: frame.documentId, url: tab.url};
   const previous = new Map();
   for (const reader of [tabReaders.get(tab.id), ...[...readerPorts.values()].map(item => item.sender), playbackOwner]) {
-    if (reader?.tab?.id === tab.id && !sameReader(reader, next)) previous.set(documentKey(reader), reader);
+    if (reader?.tab?.id === tab.id && !reader.studio && !sameReader(reader, next)) previous.set(documentKey(reader), reader);
   }
   for (const reader of previous.values()) await disposeReader(reader);
   tabReaders.set(tab.id, next); saveReaders();
   await injectReader(tab.id, next.frameId, notice, choice, toggle);
 }
 async function openDocument(tab, selection = 'default') {
+  await readersLoaded;
+  const selected = tabReaders.get(tab.id);
+  if (selection === 'default' && selected?.frameId && selected.url === tab.url) {
+    try {
+      const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id, documentIds: [selected.documentId] }, func: () => {
+        const overlay = window.__sonoraOverlay;
+        if (!overlay) return false;
+        overlay.toggle();
+        return true;
+      } });
+      if (result?.result) return;
+    } catch {}
+  }
   const frames = globalThis.SonoraFrames;
   const topResult = (await chrome.scripting.executeScript({target: {tabId: tab.id, frameIds: [0]}, func: frames.probeFrame}))?.[0];
   const top = topResult?.result;
@@ -190,10 +223,14 @@ async function openDocument(tab, selection = 'default') {
     const url = new URL(chrome.runtime.getURL('frame-permission.html'));
     url.search = new URLSearchParams({tab: tab.id, url: tab.url || top.url, origin}).toString();
     const site = origin === 'https://*.frame.claudeusercontent.com/*' ? 'all Claude artifacts' : new URL(origin).hostname;
-    await activateReader(tab, topResult, `Embedded text needs access to ${site}. Allow access in the Sonora tab to read it.`, choice, false);
+    await activateReader(tab, topResult, `Allow access to ${site} to read the embedded document.`, { ...choice, permission: true }, false);
     const existing = (await chrome.tabs.query?.({url: chrome.runtime.getURL('frame-permission.html') + '*'}))?.find(item => item.url === url.href);
-    if (existing) await chrome.tabs.update(existing.id, {active: true});
-    else await chrome.tabs.create({url: url.href});
+    await permissionsLoaded;
+    const access = existing ? await chrome.tabs.update(existing.id, {active: true}) : await chrome.tabs.create({url: url.href});
+    if (access?.id !== undefined) {
+      permissionTabs.set(access.id, { tabId: tab.id, url: tab.url || top.url });
+      await savePermissions();
+    }
     return;
   }
   await activateReader(tab, topResult, 'Sonora could not access readable text in the embedded document. Its sandbox or site restrictions may block access; try opening the document in its own tab.', choice, false);
@@ -263,6 +300,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then(() => sendResponse({ok: true})).catch(error => sendResponse({ok: false, error: error.message}));
     return true;
   }
+  if (message?.type === 'sonora-dismiss-frame-access' && sender.tab?.id !== undefined) {
+    permissionsLoaded.then(async () => {
+      for (const [id, prompt] of permissionTabs) if (prompt.tabId === sender.tab.id) {
+        permissionTabs.delete(id);
+        await chrome.tabs.remove(id).catch(() => {});
+      }
+      await savePermissions();
+    }).catch(() => {});
+    sendResponse({ ok: true });
+    return false;
+  }
   if (message?.type === 'sonora-save-position') {
     if (message.record ? !validPosition(message.record) : typeof message.document !== 'string' || message.document.length > 4096) {
       sendResponse({ ok: false, error: 'Invalid reading position.' }); return false;
@@ -281,22 +329,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.type === 'sonora-claim-playback') {
-    ownerLoaded.then(async () => {
-      await readersLoaded;
+    ownershipWrites = ownershipWrites.catch(() => {}).then(async () => {
+      await Promise.all([readersLoaded, ownerLoaded]);
+      const studio = message.player === 'studio';
+      if (studio) {
+        const url = new URL(sender.url);
+        if (sender.frameId !== 0 || url.origin !== await serverUrl() || url.pathname !== '/') {
+          sendResponse({ ok: false, error: 'The studio playback bridge is limited to the configured local reader.' });
+          return;
+        }
+      }
       const selected = tabReaders.get(sender.tab?.id);
-      if (selected && !sameReader(selected, sender)) {
+      if (!studio && selected && !sameReader(selected, sender)) {
         await disposeReader(sender);
         sendResponse({ok: true, data: {owned: false}});
         return;
       }
       const previous = playbackOwner;
-      const owner = { tab: sender.tab ? { id: sender.tab.id } : undefined, documentId: sender.documentId, frameId: sender.frameId };
+      const owner = { tab: sender.tab ? { id: sender.tab.id } : undefined, documentId: sender.documentId, frameId: sender.frameId, studio };
       playbackOwner = owner;
       chrome.storage.session?.set({ sonoraPlaybackOwner: owner }).catch(() => {});
-      if (previous?.tab?.id !== undefined && documentKey(previous) !== documentKey(owner)) {
+      if (previous?.tab?.id !== undefined && (documentKey(previous) !== documentKey(owner) || previous.studio !== studio)) {
         const target = previous.documentId ? { documentId: previous.documentId } : { frameId: previous.frameId || 0 };
-        if (previous.tab.id === owner.tab?.id) await disposeReader(previous);
-        else try { await chrome.tabs.sendMessage(previous.tab.id, { type: 'sonora-pause-playback' }, target); } catch {}
+        if (previous.tab.id === owner.tab?.id && !previous.studio && !studio) await disposeReader(previous);
+        else try { await chrome.tabs.sendMessage(previous.tab.id, { type: 'sonora-pause-playback', studio: previous.studio === true, nextStudio: studio }, target); } catch {}
       }
       sendResponse({ ok: true, data: { owned: playbackOwner === owner } });
     }).catch(error => sendResponse({ ok: false, error: error.message }));
@@ -311,6 +367,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (url.href.split('?')[0] !== chrome.runtime.getURL('frame-permission.html')) throw new Error('Invalid frame permission page.');
       const tab = await chrome.tabs.get(Number(url.searchParams.get('tab')));
       if (tab.url !== url.searchParams.get('url')) throw new Error('The page changed. Click Sonora again on the page you want to read.');
+      await permissionsLoaded;
+      if (permissionTabs.delete(sender.tab?.id)) await savePermissions();
       const origin = globalThis.SonoraFrames.originPattern(url.searchParams.get('origin'));
       if (!origin) throw new Error('Invalid embedded site.');
       if (message.granted && await chrome.permissions.contains({ origins: [origin] })) await injectSafely(tab, 'embedded');

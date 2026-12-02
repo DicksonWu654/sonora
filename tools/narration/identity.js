@@ -15,11 +15,11 @@ const buildFiles = [
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const build = digest(JSON.stringify(buildFiles.map(file => [file, digest(fs.readFileSync(path.join(root, file)))])));
 
-async function fingerprintAssets() {
+async function fingerprintAssets(signal) {
   const hashes = [];
   for (const file of modelFiles) {
     const hash = createHash('sha256');
-    for await (const bytes of fs.createReadStream(path.join(config.modelDir, file), { highWaterMark: 1024 * 1024 })) hash.update(bytes);
+    for await (const bytes of fs.createReadStream(path.join(config.modelDir, file), { highWaterMark: 1024 * 1024, signal })) hash.update(bytes);
     hashes.push([file, hash.digest('hex')]);
   }
   return digest(JSON.stringify([config.revision, config.device, dataDirectory, hashes]));

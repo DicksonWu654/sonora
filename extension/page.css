@@ -1,4 +1,4 @@
-:where(.sonora-readable-block:not(pre)) {
+:where(.sonora-click-reading) :where(.sonora-readable-block:not(pre)) {
   cursor: pointer !important;
 }
 
@@ -16,43 +16,48 @@
   background-color: rgba(216, 178, 139, .32);
 }
 
-:where(.sonora-readable-block):hover {
+:where(.sonora-click-reading) :where(.sonora-readable-block):hover {
   outline: 2px solid rgba(216, 178, 139, .72) !important;
   outline-offset: 3px !important;
   border-radius: 3px !important;
 }
 
 :where(.sonora-current-block) {
-  outline: 2px solid rgba(216, 178, 139, .95) !important;
+  outline: 1px solid #b77e3e !important;
   outline-offset: 3px !important;
   border-radius: 3px !important;
   background-color: rgba(216, 178, 139, .11) !important;
 }
 
-/* Code passages use text ranges, preserving syntax spans and React markup. */
 :where(.sonora-code-block),
 :where(.sonora-code-block):hover {
   outline: none !important;
   background-color: transparent !important;
 }
 
-/* Google Docs paints the words on canvas. Its SVG annotations have the exact
-   line positions, so highlight those rectangles without outlining the canvas. */
 :where(.sonora-docs-passage),
 :where(.sonora-docs-passage):hover {
   outline: none !important;
   background: none !important;
 }
 
-.sonora-docs-passage rect[aria-label] {
+:where(.sonora-click-reading) .sonora-docs-passage rect[aria-label] {
   pointer-events: all !important;
   cursor: pointer !important;
 }
 
-.sonora-docs-passage.sonora-hover-block rect[aria-label],
+:where(.sonora-click-reading) .sonora-docs-passage.sonora-hover-block rect[aria-label],
 .sonora-docs-passage.sonora-current-block rect[aria-label] {
   opacity: 1 !important;
   fill: rgba(216, 178, 139, .18) !important;
   stroke: rgba(216, 178, 139, .8) !important;
   stroke-width: 1.5px !important;
+}
+
+:where(.sonora-click-reading) :is(a, button, input, textarea, select, summary, [role="link"], [role="button"]) { cursor: revert !important; }
+
+:where(.sonora-click-reading) :where([data-testid^="conversation-turn-"] .markdown) :where(p, li, h1, h2, h3, h4, td):hover {
+  outline: 1px solid #b77e3e;
+  outline-offset: 3px;
+  cursor: pointer;
 }

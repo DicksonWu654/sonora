@@ -8,6 +8,8 @@ const serverPath = path.join(root, 'server.js');
 const LOOPBACK = '127.0.0.1';
 const DEFAULT_PORT = 8787;
 const DEFAULT_BACKEND_PORT = 8788;
+const BACKEND_START_MS = 15000;
+const startupTimeout = () => Object.assign(new Error('Sonora server did not start within 15 seconds. Check the launcher log.'), { code: 'SONORA_BACKEND_TIMEOUT' });
 const DEFAULT_IDLE_MS = 60 * 60 * 1000;
 const DEFAULT_ACTIVE_JOB_CHECK_MS = 30 * 1000;
 const ACTIVE_JOB_STATES = new Set(['queued', 'rendering', 'encoding']);
@@ -65,9 +67,9 @@ function createSupervisor(options = {}) {
     scheduleIdleCheck();
   }
 
-  function waitForBackend(child) {
+  function waitForBackend(child, signal) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => finish(new Error('Sonora server did not start within 15 seconds.')), 15000);
+      const onTimeout = () => finish(startupTimeout());
       const onExit = () => finish(new Error('Sonora server stopped while starting.'));
       const onError = error => finish(error);
       const onMessage = message => {
@@ -75,7 +77,7 @@ function createSupervisor(options = {}) {
         if (message?.type === 'sonora-listen-error') finish(Object.assign(new Error(message.message), { code: message.code }));
       };
       function finish(error) {
-        clearTimeout(timer);
+        signal.removeEventListener('abort', onTimeout);
         child.off('exit', onExit);
         child.off('error', onError);
         child.off('message', onMessage);
@@ -84,14 +86,17 @@ function createSupervisor(options = {}) {
       child.once('exit', onExit);
       child.once('error', onError);
       child.on('message', onMessage);
+      signal.addEventListener('abort', onTimeout, { once: true });
+      if (signal.aborted) onTimeout();
     });
   }
 
-  async function adoptBackend() {
+  async function adoptBackend(signal) {
     let status;
     try {
-      status = await requestJson('/api/narration/status', 2500);
+      status = await requestJson('/api/narration/status', 2500, signal);
     } catch (error) {
+      if (signal.aborted) throw startupTimeout();
       if (error.code === 'ECONNREFUSED') return false;
       throw needsFreePort('an unverified service');
     }
@@ -103,7 +108,8 @@ function createSupervisor(options = {}) {
       const reason = status.state === 'not-installed' ? 'a Sonora backend without installed voice assets' : 'a Sonora backend that is still warming up or failed to start';
       throw needsFreePort(reason);
     }
-    const assets = await fingerprintAssets().catch(() => null);
+    const assets = await fingerprintAssets(signal).catch(() => null);
+    if (signal.aborted) throw startupTimeout();
     if (typeof identity.instance !== 'string' || !identity.instance || !assets || identity.assets !== assets) throw needsFreePort('a Sonora backend with different voice assets or configuration');
     if (closed) return false;
     backend = { instance: identity.instance };
@@ -112,7 +118,8 @@ function createSupervisor(options = {}) {
   }
 
   async function startBackend() {
-    if (await adoptBackend()) return;
+    const signal = AbortSignal.timeout(BACKEND_START_MS);
+    if (await adoptBackend(signal)) return;
     if (closed) throw new Error('Sonora supervisor is closing.');
     const child = spawnBackend();
     backend = child;
@@ -123,11 +130,11 @@ function createSupervisor(options = {}) {
       }
     });
     try {
-      await waitForBackend(child);
+      await waitForBackend(child, signal);
     } catch (error) {
       if (backend === child) backend = null;
       child.kill();
-      if (error.code === 'EADDRINUSE' && await adoptBackend()) return;
+      if (error.code === 'EADDRINUSE' && await adoptBackend(signal)) return;
       throw error;
     }
   }
@@ -140,9 +147,9 @@ function createSupervisor(options = {}) {
     return startPromise;
   }
 
-  function requestJson(pathname, timeout = 5000) {
+  function requestJson(pathname, timeout = 5000, signal) {
     return new Promise((resolve, reject) => {
-      const request = http.get({ host: LOOPBACK, port: backendPort, path: pathname, headers: { host: `${LOOPBACK}:${backendPort}` } }, response => {
+      const request = http.get({ host: LOOPBACK, port: backendPort, path: pathname, signal, headers: { host: `${LOOPBACK}:${backendPort}` } }, response => {
         let body = '';
         response.setEncoding('utf8');
         response.on('data', chunk => { body += chunk; });
@@ -156,7 +163,8 @@ function createSupervisor(options = {}) {
           catch { reject(new Error('Sonora server returned invalid JSON.')); }
         });
       });
-      request.setTimeout(timeout, () => request.destroy(new Error('Sonora server did not respond.')));
+      const deadline = setTimeout(() => request.destroy(new Error('Sonora server did not respond.')), timeout);
+      request.once('close', () => clearTimeout(deadline));
       request.on('error', reject);
     });
   }
@@ -274,7 +282,7 @@ function createSupervisor(options = {}) {
       await forward(req, res);
     } catch (error) {
       req.resume();
-      if (!res.headersSent) json(res, 503, { error: error.code === 'SONORA_BACKEND_CONFLICT' ? error.message : 'Sonora is starting. Try again in a moment.' });
+      if (!res.headersSent) json(res, 503, { error: ['SONORA_BACKEND_CONFLICT', 'SONORA_BACKEND_TIMEOUT'].includes(error.code) ? error.message : 'Sonora is starting. Try again in a moment.' });
       console.error(`Sonora supervisor: ${error.message}`);
     } finally {
       activeRequests--;
