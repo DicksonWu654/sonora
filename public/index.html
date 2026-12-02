@@ -2,98 +2,170 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#111513">
-  <title>Voxleaf — books, in a better voice</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Sonora · Book reader</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,500;9..144,600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
-  <div class="app-shell">
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      <symbol id="icon-book" viewBox="0 0 24 24"><path d="M12 6c-2.4-2-5-2.6-9-2v15c4-.6 6.6 0 9 2 2.4-2 5-2.6 9-2V4c-4-.6-6.6 0-9 2v15"/></symbol>
+      <symbol id="icon-contents" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+      <symbol id="icon-library" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM8 4h4v16H8zM14 5l4-1 4 15-4 1z"/></symbol>
+      <symbol id="icon-import" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 15v5h16v-5"/></symbol>
+      <symbol id="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+      <symbol id="icon-moon" viewBox="0 0 24 24"><path d="M20.8 14.1A9 9 0 0 1 9.9 3.2a9 9 0 1 0 10.9 10.9Z"/></symbol>
+      <symbol id="icon-play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M7 3.8a.8.8 0 0 1 1.2-.7l12.4 8.2a.8.8 0 0 1 0 1.4L8.2 20.9a.8.8 0 0 1-1.2-.7z"/></symbol>
+      <symbol id="icon-pause" viewBox="0 0 24 24"><path d="M9 5v14m6-14v14" stroke-width="3"/></symbol>
+      <symbol id="icon-previous" viewBox="0 0 24 24"><path d="M5 6v12m13-12-9 6 9 6z"/></symbol>
+      <symbol id="icon-next" viewBox="0 0 24 24"><path d="M19 6v12M6 6l9 6-9 6z"/></symbol>
+      <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="icon-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    </defs>
+  </svg>
+  <div class="app-shell" id="app-shell">
     <header class="topbar">
-      <a href="#" class="wordmark" aria-label="Voxleaf home"><span class="wordmark-mark">◒</span><span>voxleaf</span></a>
-      <div class="topbar-context" id="topbar-context">Local listening studio</div>
-      <div class="topbar-actions">
-        <span class="engine-chip" id="engine-chip"><i></i><span>checking voice</span></span>
-        <button class="text-button" id="reset-btn" type="button" hidden>Import another</button>
+      <div class="topbar-inner">
+        <a href="./" class="wordmark"><span class="brand-mark"><svg><use href="#icon-book"/></svg></span>Sonora</a>
+        <nav class="studio-nav" aria-label="Studio">
+          <button class="nav-button" id="contents-btn" type="button" aria-haspopup="dialog" hidden>
+            <svg aria-hidden="true"><use href="#icon-contents"/></svg><span>Contents</span>
+          </button>
+          <button class="nav-button" type="button" data-import>
+            <svg aria-hidden="true"><use href="#icon-import"/></svg><span>Import</span>
+          </button>
+          <button class="nav-button" id="library-btn" type="button" aria-haspopup="dialog">
+            <svg aria-hidden="true"><use href="#icon-library"/></svg><span>Library</span>
+          </button>
+        </nav>
+        <button class="icon-button theme-button" id="theme-btn" type="button" aria-label="Switch theme" title="Switch theme">
+          <svg aria-hidden="true"><use href="#icon-moon"/></svg>
+        </button>
       </div>
     </header>
 
-    <main>
-      <section class="landing" id="landing-view">
-        <div class="landing-copy">
-          <p class="eyebrow"><span class="eyebrow-line"></span> A private reading room</p>
-          <h1>Give your books<br><em>a better voice.</em></h1>
-          <p class="lede">Drop in a PDF, EPUB, or text file. Voxleaf turns it into a calm, natural listening session on your device.</p>
-          <div class="landing-actions">
-            <label class="primary-button" for="book-input">Choose a book <span>↗</span></label>
-            <button class="secondary-button" id="sample-btn" type="button"><span class="book-glyph">▤</span> Try Moby-Dick</button>
+    <section class="transport" id="transport" aria-label="Playback" hidden>
+      <div class="transport-inner">
+        <div class="transport-position">
+          <div class="transport-caption">
+            <span class="playback-status" id="voice-state" role="status">Ready to read</span>
+            <span class="passage-copy" id="passage-copy"></span>
           </div>
-          <p class="privacy-note"><span class="lock-glyph">⌁</span> Books and synthetic narration stay on your studio server. Your podcast feed uses a private link.</p>
+          <progress id="passage-progress" aria-label="Passage progress" max="1" value="0"></progress>
         </div>
-        <div class="landing-art" aria-hidden="true">
-          <div class="orb orb-back"></div>
-          <div class="orb orb-main"><div class="orb-inner"></div></div>
-          <div class="sound-wave wave-one"></div><div class="sound-wave wave-two"></div><div class="sound-wave wave-three"></div>
-          <div class="art-label art-label-top">READ / LISTEN</div>
-          <div class="art-label art-label-bottom">01 — LOCAL VOICE</div>
-          <div class="art-spine"></div>
+        <div class="transport-controls">
+          <button class="icon-button" id="previous-btn" type="button" aria-label="Previous passage" title="Previous passage">
+            <svg aria-hidden="true"><use href="#icon-previous"/></svg>
+          </button>
+          <button class="play-button" id="listen-btn" type="button" aria-label="Play">
+            <svg aria-hidden="true"><use href="#icon-play"/></svg><span>Play</span>
+          </button>
+          <button class="icon-button" id="next-btn" type="button" aria-label="Next passage" title="Next passage">
+            <svg aria-hidden="true"><use href="#icon-next"/></svg>
+          </button>
         </div>
-        <div class="supported-types"><span>Works with</span><b>PDF</b><b>EPUB</b><b>TXT</b><b>MD</b><span class="supported-tail">— DRM-free Kindle books via EPUB export</span></div>
+        <div class="transport-options">
+          <div class="voice-option">
+            <select id="voice-select" aria-label="Narration voice">
+              <option value="af_heart">Heart</option>
+              <option value="af_bella">Bella</option>
+              <option value="browser" hidden disabled>Browser voice</option>
+            </select>
+            <svg aria-hidden="true"><use href="#icon-chevron"/></svg>
+          </div>
+          <details class="speed" id="speed-options">
+            <summary id="speed-label" aria-label="Playback speed">1×</summary>
+            <div class="speed-panel">
+              <label for="speed-range">Playback speed <output id="speed-value" for="speed-range">1×</output></label>
+              <input type="range" id="speed-range" min="1" max="3" step="0.1" value="1">
+              <div class="speed-presets" aria-label="Speed presets">
+                <button type="button" data-rate="1">1×</button>
+                <button type="button" data-rate="1.5">1.5×</button>
+                <button type="button" data-rate="2">2×</button>
+                <button type="button" data-rate="2.5">2.5×</button>
+                <button type="button" data-rate="3">3×</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <div class="import-status" id="import-status" role="status" hidden></div>
+    <main id="reading-scroll">
+      <section class="landing" id="landing-view" aria-labelledby="landing-title">
+        <div class="landing-copy">
+          <h1 id="landing-title">Read with<br><em>a voice.</em></h1>
+          <p>Listen to a book on your device, pick up where you left off, or turn it into a private podcast.</p>
+          <button class="primary-button" type="button" data-import>Choose a book <svg aria-hidden="true"><use href="#icon-import"/></svg></button>
+          <p class="file-types">EPUB, PDF, TXT or Markdown</p>
+        </div>
+        <div class="sample">
+          <div class="sample-cover">
+            <span>Herman Melville</span>
+            <strong>Moby-Dick</strong>
+            <i>“Call me Ishmael.”</i>
+          </div>
+          <button class="text-button" id="sample-btn" type="button">Try Moby-Dick <svg aria-hidden="true"><use href="#icon-arrow"/></svg></button>
+        </div>
       </section>
 
-      <section class="reader-view" id="reader-view" hidden>
-        <aside class="chapter-rail" aria-label="Book chapters">
-          <div class="rail-label">YOUR BOOK</div>
-          <h2 id="book-title">Untitled book</h2>
-          <p class="book-meta" id="book-meta">0 chapters · 0 min read</p>
-          <div class="chapter-list" id="chapter-list"></div>
-          <button class="rail-import" id="rail-import" type="button">＋ Add another book</button>
-        </aside>
-        <section class="reader-main">
-          <div class="reader-heading">
-            <div>
-              <p class="eyebrow"><span class="eyebrow-line"></span> Now reading</p>
-              <h1 id="chapter-title">Chapter one</h1>
-              <p class="chapter-subtitle" id="chapter-subtitle"></p>
-            </div>
-            <div class="progress-copy" id="progress-copy">1 / 1</div>
-          </div>
-          <div class="reading-progress"><i id="reading-progress-bar"></i></div>
-          <article class="book-text" id="book-text" tabindex="0" aria-label="Book text"></article>
-        </section>
-        <aside class="listen-rail" aria-label="Listening controls">
-          <div class="listen-label">LISTENING ROOM</div>
-          <div class="voice-orb" id="voice-orb"><span class="voice-orb-core"></span><span class="voice-orb-ring ring-a"></span><span class="voice-orb-ring ring-b"></span></div>
-          <p class="voice-state" id="voice-state" role="status" aria-live="polite">Ready when you are</p>
-          <p class="voice-detail" id="voice-detail">Choose a chapter to begin</p>
-          <div class="voice-select-wrap"><label for="voice-select">Voice</label><select id="voice-select"><option value="af_heart">Heart · warm</option><option value="af_bella">Bella · clear</option><option value="browser">Browser voice</option></select></div>
-          <button class="listen-button" id="listen-btn" type="button"><span class="play-icon">▶</span><span>Listen to chapter</span></button>
-          <div class="export-actions">
-            <button class="secondary-button" id="preview-btn" type="button">Make short preview</button>
-            <button class="listen-button" id="export-btn" type="button">Convert full book to MP3</button>
-            <p class="tip">Conversion keeps running when you close this page. Completed MP3s appear in your podcast feed.</p>
-          </div>
-          <audio id="audio" preload="auto"></audio>
-          <div class="listen-rule"></div>
-          <p class="tip"><span>TIP</span> You can keep reading while the voice plays. Click any paragraph to start there.</p>
-        </aside>
-      </section>
-      <section class="library" id="library" aria-label="Conversions and podcast feed">
-        <div class="library-heading"><div><p class="eyebrow">YOUR AUDIOBOOKS</p><h2>MP3s &amp; podcast feed</h2></div><button class="secondary-button" id="copy-feed" type="button">Copy private RSS URL</button></div>
-        <input id="feed-url" readonly aria-label="Private podcast RSS URL" hidden>
-        <p class="tip" id="empty-library">Import a book, then make a short preview or convert it to MP3. Add your private RSS URL in your podcast app.</p>
-        <div id="job-list" aria-live="polite"></div>
+      <section class="reader" id="reader-view" aria-labelledby="chapter-title" hidden>
+        <div class="reader-heading">
+          <p class="book-byline"><span id="reader-book-title"></span><span id="reader-author" hidden></span></p>
+          <h1 id="chapter-title" tabindex="-1"></h1>
+          <p class="chapter-position" id="chapter-position"></p>
+        </div>
+        <article class="book-text" id="book-text" aria-labelledby="chapter-title"></article>
       </section>
     </main>
-
-    <footer class="footer"><span>VOXLEAF / 2026</span><span>LOCAL-FIRST AUDIOBOOKS</span></footer>
+    <audio id="audio" preload="auto"></audio>
     <input id="book-input" type="file" accept=".txt,.md,.pdf,.epub,text/plain,application/pdf,application/epub+zip" hidden>
-    <div class="toast" id="toast" role="status" aria-live="polite"></div>
   </div>
+
+  <dialog class="drawer contents-drawer" id="contents" aria-labelledby="contents-title">
+    <div class="drawer-heading">
+      <h2 id="contents-title">Contents</h2>
+      <form method="dialog"><button class="icon-button" aria-label="Close contents" autofocus><svg aria-hidden="true"><use href="#icon-close"/></svg></button></form>
+    </div>
+    <div class="drawer-book">
+      <p id="book-title"></p>
+      <p class="book-meta" id="book-meta"></p>
+    </div>
+    <nav class="chapter-list" id="chapter-list" aria-label="Chapters"></nav>
+  </dialog>
+
+  <dialog class="drawer library-drawer" id="library" aria-labelledby="library-title">
+    <div class="drawer-heading">
+      <h2 id="library-title">Library</h2>
+      <form method="dialog"><button class="icon-button" aria-label="Close library" autofocus><svg aria-hidden="true"><use href="#icon-close"/></svg></button></form>
+    </div>
+    <div class="library-scroll">
+      <section class="library-section" id="conversion-actions" hidden>
+        <h3>Convert this book</h3>
+        <p>Conversion continues after you close the studio. Finished MP3s appear in your podcast feed.</p>
+        <div class="library-actions">
+          <button class="secondary-button" id="preview-btn" type="button">Make short preview</button>
+          <button class="primary-button" id="export-btn" type="button">Convert full book to MP3</button>
+        </div>
+      </section>
+      <section class="library-section">
+        <h3>Private podcast feed</h3>
+        <p>Add the private RSS URL to your podcast app to listen to your converted books.</p>
+        <button class="secondary-button" id="copy-feed" type="button">Copy private RSS URL</button>
+        <input id="feed-url" readonly aria-label="Private podcast RSS URL" hidden>
+      </section>
+      <section class="library-section">
+        <h3>Conversions</h3>
+        <p id="library-status" role="status" hidden></p>
+        <p id="empty-library">No conversions yet.</p>
+        <div id="job-list"></div>
+      </section>
+    </div>
+  </dialog>
   <script src="text.js"></script>
   <script src="app.js" type="module"></script>
 </body>
